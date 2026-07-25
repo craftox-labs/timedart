@@ -145,6 +145,29 @@ class TimerStore {
   /// — it's derived from timestamps, not ticked).
   void tick() => _session.tick();
 
+  /// Re-derive the running session's elapsed from the durable row's wall-clock
+  /// anchor (`accumulatedSeconds` frozen at the last transition, plus the gap
+  /// since `runningSince`). The UI ticker counts in-process seconds, which
+  /// FREEZE while the OS suspends the app (Android lock/doze, laptop sleep) —
+  /// so on return the display, and any subsequent [finish], would undercount
+  /// the suspended interval. Call this on app resume to snap elapsed back to
+  /// true wall-clock time. A no-op when nothing is running (paused/idle time is
+  /// already frozen and correct). Preserves bindings, description and row id —
+  /// only the derived elapsed changes.
+  Future<void> resyncElapsed({required DateTime now}) async {
+    if (!_session.isRunning) return;
+    final row = await _db.activeTimer();
+    if (row == null || row.runningSince == null) return;
+    final gap = now.difference(row.runningSince!).inSeconds;
+    _session.restore(
+      elapsed: row.accumulatedSeconds + (gap < 0 ? 0 : gap),
+      startedAt: row.startedAt,
+      projectId: row.projectId,
+      taskId: row.taskId,
+      running: true,
+    );
+  }
+
   /// Stop: persist the finished span as a [TimeEntry], tombstone the
   /// active-timer row, and reset the session. Returns what was saved, or null
   /// when there's nothing to record (empty session or no bound project/task).

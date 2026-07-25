@@ -944,10 +944,15 @@ class _AdaptiveShellState extends State<AdaptiveShell>
     // maintainer has opted in. Restoring `sync.delta.enabled == '1'` arms the
     // scheduler and kicks the first pass (sign-in + adoption). While off, every
     // trigger is a no-op. Maintainer-only — inert without the build gate.
+    // Observe app lifecycle in EVERY build: on resume we re-derive the running
+    // timer from its wall-clock anchor (the UI ticker freezes while the OS
+    // suspends us, so a phone lock / laptop sleep would otherwise undercount —
+    // see TimerController.resyncElapsed). Sync's foreground trigger piggybacks
+    // on the same callback but only fires when the delta layer is configured.
+    WidgetsBinding.instance.addObserver(this);
     if (deltaSyncConfigured) {
       final sync = SyncController(widget.db);
       _sync = sync;
-      WidgetsBinding.instance.addObserver(this);
       _timer.onEntryCommitted = () => sync.requestSync(SyncTrigger.timerStop);
       _timer.onTimerChanged = () => sync.requestSync(SyncTrigger.timerChanged);
       widget.db.syncSetting(kSyncEnabled).then((v) {
@@ -978,7 +983,7 @@ class _AdaptiveShellState extends State<AdaptiveShell>
 
   @override
   void dispose() {
-    if (_sync != null) WidgetsBinding.instance.removeObserver(this);
+    WidgetsBinding.instance.removeObserver(this);
     _sync?.dispose();
     _projectsSub?.cancel();
     _panelCursor.dispose();
@@ -994,10 +999,14 @@ class _AdaptiveShellState extends State<AdaptiveShell>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    // Sync on return-to-foreground so the other device's edits land promptly.
-    // Silent (no snackbar) — the status line reflects it. Only registered as an
-    // observer when sync is active, so `_sync` is non-null here.
     if (state == AppLifecycleState.resumed) {
+      // Snap a running timer back to wall-clock time — the ticker froze while
+      // we were suspended (phone lock / sleep), so the counter and any finish
+      // would otherwise undercount. Always runs; independent of sync.
+      _timer.resyncElapsed();
+      // Sync on return-to-foreground so the other device's edits land promptly.
+      // Silent (no snackbar) — the status line reflects it. No-op when the
+      // delta layer isn't configured (`_sync` null in released builds).
       _sync?.requestSync(SyncTrigger.foreground);
     }
   }
