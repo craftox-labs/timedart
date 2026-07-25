@@ -757,8 +757,9 @@ class _AdaptiveShellState extends State<AdaptiveShell>
             children.add(
               Text(
                 error!,
-                style:
-                    TextStyle(color: Theme.of(dialogContext).colorScheme.error),
+                style: TextStyle(
+                  color: Theme.of(dialogContext).colorScheme.error,
+                ),
               ),
             );
           }
@@ -774,10 +775,8 @@ class _AdaptiveShellState extends State<AdaptiveShell>
               FilledButton(
                 onPressed: busy
                     ? null
-                    : () => submit(
-                          auth.signOut,
-                          'Signed out — local data kept.',
-                        ),
+                    : () =>
+                          submit(auth.signOut, 'Signed out — local data kept.'),
                 child: const Text('Sign out'),
               ),
             );
@@ -1078,60 +1077,60 @@ class _AdaptiveShellState extends State<AdaptiveShell>
 
       final detail = _detail;
       return SettingsPanel(
-          db: widget.db,
-          selectedTemplateId: detail is _TemplateEditorDetail
-              ? detail.template?.id
-              : null,
-          selectedProfileId: detail is _ProfileEditorDetail
-              ? detail.profile?.id
-              : null,
-          onBack: () => run(_showTracker),
-          onAddTemplate: () => run(_addTemplate),
-          onEditTemplate: (t, {startEditing = false}) =>
-              run(() => _editTemplate(t, startEditing: startEditing)),
-          onAddProfile: () => run(_addProfile),
-          onEditProfile: (p, {startEditing = false}) =>
-              run(() => _editProfile(p, startEditing: startEditing)),
-          onRerunOnboarding: widget.onRerunOnboarding,
-          onExportData: () async => run(_exportData),
-          onImportData: () async => run(_importData),
-          onCheckForUpdates: kIsWeb ? null : () async => run(_checkForUpdates),
-          // Maintainer-only "Sync now" — Phase 5a delta-sync (#294). Wired only
-          // in an ENABLE_DELTA_SYNC build with keys; released builds omit it.
-          onSyncNow: deltaSyncConfigured ? () async => run(_syncNow) : null,
-          // The 5c controller drives the Sync-now row's status suffix (idle /
-          // syncing / synced Xm ago / offline) and the 5d enable/disable state.
-          // Null in released builds.
-          syncController: _sync,
-          // Maintainer-only delta opt-in + details (Phase 5d, #294). Wired only
-          // in an ENABLE_DELTA_SYNC build; released builds omit both rows.
-          onToggleDeltaSync: deltaSyncConfigured
-              ? () async => run(_toggleDeltaSync)
-              : null,
-          onSyncDetails: deltaSyncConfigured
-              ? () async => run(_showSyncDetails)
-              : null,
-          // Maintainer-only email sign-in / sign-out (Auth slice 1, #310).
-          onSyncAccount: deltaSyncConfigured
-              ? () async => run(_showSyncAccount)
-              : null,
-          // Same footer as the normal panel; Shortcuts only where keys are live.
-          onShowHelp: keyboardNav ? () => showShortcutsHelp(context) : null,
-          onOpenSettings: () => run(_openSettings),
-          onOpenTracker: () => run(_showTracker),
-          onFocusTracker: keyboardNav ? _focusTracker : null,
-          onFocusPanel: keyboardNav ? _focusPanel : null,
-          settingsActive: true,
-          showFooter: showFooter,
-          showBadge: showBadge,
-          autofocus: keyboardNav,
-          // Keyboard nav wired only where the panel is persistent (wide) —
-          // mirrors SidePanel below, so Tab/Ctrl-h/Ctrl-l pane-switching can
-          // actually reach this panel's row cursor instead of a focus node
-          // nothing is listening on.
-          cursorFocusNode: keyboardNav ? _settingsCursor : null,
-          searchFocusNode: keyboardNav ? _settingsSearch : null,
-        );
+        db: widget.db,
+        selectedTemplateId: detail is _TemplateEditorDetail
+            ? detail.template?.id
+            : null,
+        selectedProfileId: detail is _ProfileEditorDetail
+            ? detail.profile?.id
+            : null,
+        onBack: () => run(_showTracker),
+        onAddTemplate: () => run(_addTemplate),
+        onEditTemplate: (t, {startEditing = false}) =>
+            run(() => _editTemplate(t, startEditing: startEditing)),
+        onAddProfile: () => run(_addProfile),
+        onEditProfile: (p, {startEditing = false}) =>
+            run(() => _editProfile(p, startEditing: startEditing)),
+        onRerunOnboarding: widget.onRerunOnboarding,
+        onExportData: () async => run(_exportData),
+        onImportData: () async => run(_importData),
+        onCheckForUpdates: kIsWeb ? null : () async => run(_checkForUpdates),
+        // Maintainer-only "Sync now" — Phase 5a delta-sync (#294). Wired only
+        // in an ENABLE_DELTA_SYNC build with keys; released builds omit it.
+        onSyncNow: deltaSyncConfigured ? () async => run(_syncNow) : null,
+        // The 5c controller drives the Sync-now row's status suffix (idle /
+        // syncing / synced Xm ago / offline) and the 5d enable/disable state.
+        // Null in released builds.
+        syncController: _sync,
+        // Maintainer-only delta opt-in + details (Phase 5d, #294). Wired only
+        // in an ENABLE_DELTA_SYNC build; released builds omit both rows.
+        onToggleDeltaSync: deltaSyncConfigured
+            ? () async => run(_toggleDeltaSync)
+            : null,
+        onSyncDetails: deltaSyncConfigured
+            ? () async => run(_showSyncDetails)
+            : null,
+        // Maintainer-only email sign-in / sign-out (Auth slice 1, #310).
+        onSyncAccount: deltaSyncConfigured
+            ? () async => run(_showSyncAccount)
+            : null,
+        // Same footer as the normal panel; Shortcuts only where keys are live.
+        onShowHelp: keyboardNav ? () => showShortcutsHelp(context) : null,
+        onOpenSettings: () => run(_openSettings),
+        onOpenTracker: () => run(_showTracker),
+        onFocusTracker: keyboardNav ? _focusTracker : null,
+        onFocusPanel: keyboardNav ? _focusPanel : null,
+        settingsActive: true,
+        showFooter: showFooter,
+        showBadge: showBadge,
+        autofocus: keyboardNav,
+        // Keyboard nav wired only where the panel is persistent (wide) —
+        // mirrors SidePanel below, so Tab/Ctrl-h/Ctrl-l pane-switching can
+        // actually reach this panel's row cursor instead of a focus node
+        // nothing is listening on.
+        cursorFocusNode: keyboardNav ? _settingsCursor : null,
+        searchFocusNode: keyboardNav ? _settingsSearch : null,
+      );
     }
 
     // The client/project tree. It's the wide right pane in Tracker mode, and
@@ -1247,7 +1246,8 @@ class _AdaptiveShellState extends State<AdaptiveShell>
         transitionBuilder: (child, primary, secondary) => FadeThroughTransition(
           animation: primary,
           secondaryAnimation: secondary,
-          fillColor: Colors.transparent, // no flash of canvasColor between pages
+          fillColor:
+              Colors.transparent, // no flash of canvasColor between pages
           child: child,
         ),
         child: KeyedSubtree(key: ValueKey(_detail.runtimeType), child: page),
@@ -1531,70 +1531,72 @@ class _AdaptiveShellState extends State<AdaptiveShell>
                 // bar's transparent bottom safe-area strip. ClipRect confines it
                 // to the body bounds; the open sheet is within bounds, untouched.
                 child: ClipRect(
-                  child: Padding(
-                    padding: EdgeInsets.only(
-                      bottom: MediaQuery.viewInsetsOf(context).bottom,
-                    ),
-                    child: LayoutBuilder(
-                      builder: (context, bodyC) {
-                        // Sheet height in pixels — the divisor that maps a drag in
-                        // logical pixels to the controller's 0..1 range for 1:1
-                        // finger tracking.
-                        final sheetHeight = bodyC.maxHeight * 0.85;
-                        return Align(
-                          alignment: Alignment.bottomCenter,
-                          child: IgnorePointer(
-                            ignoring: !_panelOpen,
-                            child: SlideTransition(
-                              position: _sheetOffset,
-                              child: FractionallySizedBox(
-                                heightFactor: 0.85,
-                                child: Material(
-                                  color: scheme.surface,
-                                  clipBehavior: Clip.antiAlias,
-                                  shape: const RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.vertical(
-                                      top: Radius.circular(AppTokens.radiusLg),
-                                    ),
-                                    side: BorderSide(
-                                      color: AppTokens.colorBorder,
-                                      width: AppTokens.strokeThin,
-                                    ),
+                  // No keyboard inset here. The Scaffold's resizeToAvoidBottom-
+                  // Inset (default true) already shrinks the body above the
+                  // keyboard, so the bottom-aligned sheet sits clear of it and
+                  // its Search box stays visible. Adding a viewInsets bottom
+                  // padding on top of that double-compensated: it squashed the
+                  // OPEN sheet into a strip at the top, and lifted the CLOSED,
+                  // off-screen sheet back up over the tracker's Description
+                  // field (#335). One compensation — the Scaffold's — is enough.
+                  child: LayoutBuilder(
+                    builder: (context, bodyC) {
+                      // Sheet height in pixels — the divisor that maps a drag in
+                      // logical pixels to the controller's 0..1 range for 1:1
+                      // finger tracking.
+                      final sheetHeight = bodyC.maxHeight * 0.85;
+                      return Align(
+                        alignment: Alignment.bottomCenter,
+                        child: IgnorePointer(
+                          ignoring: !_panelOpen,
+                          child: SlideTransition(
+                            position: _sheetOffset,
+                            child: FractionallySizedBox(
+                              heightFactor: 0.85,
+                              child: Material(
+                                color: scheme.surface,
+                                clipBehavior: Clip.antiAlias,
+                                shape: const RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.vertical(
+                                    top: Radius.circular(AppTokens.radiusLg),
                                   ),
-                                  child: Column(
-                                    children: [
-                                      // Grab handle — drag it to follow the finger,
-                                      // release to fling/snap open or closed.
-                                      GestureDetector(
-                                        behavior: HitTestBehavior
-                                            .opaque, // catch drags on the whole strip, not just the 4px bar
-                                        onVerticalDragUpdate: (d) =>
-                                            _sheetCtrl.value -=
-                                                d.delta.dy / sheetHeight,
-                                        onVerticalDragEnd: (d) => _settleSheet(
-                                          d.primaryVelocity ?? 0,
-                                        ),
-                                        child: const SheetGrabHandle(),
-                                      ),
-                                      Expanded(
-                                        // Always the client/project tree, even
-                                        // in Settings mode (the sections list is
-                                        // the full-page body now) — so the
-                                        // centre button always reaches clients.
-                                        child: trackerPanelView(
-                                          before: _closePanel,
-                                          showFooter: false,
-                                        ),
-                                      ),
-                                    ],
+                                  side: BorderSide(
+                                    color: AppTokens.colorBorder,
+                                    width: AppTokens.strokeThin,
                                   ),
+                                ),
+                                child: Column(
+                                  children: [
+                                    // Grab handle — drag it to follow the finger,
+                                    // release to fling/snap open or closed.
+                                    GestureDetector(
+                                      behavior: HitTestBehavior
+                                          .opaque, // catch drags on the whole strip, not just the 4px bar
+                                      onVerticalDragUpdate: (d) =>
+                                          _sheetCtrl.value -=
+                                              d.delta.dy / sheetHeight,
+                                      onVerticalDragEnd: (d) =>
+                                          _settleSheet(d.primaryVelocity ?? 0),
+                                      child: const SheetGrabHandle(),
+                                    ),
+                                    Expanded(
+                                      // Always the client/project tree, even
+                                      // in Settings mode (the sections list is
+                                      // the full-page body now) — so the
+                                      // centre button always reaches clients.
+                                      child: trackerPanelView(
+                                        before: _closePanel,
+                                        showFooter: false,
+                                      ),
+                                    ),
+                                  ],
                                 ),
                               ),
                             ),
                           ),
-                        );
-                      },
-                    ),
+                        ),
+                      );
+                    },
                   ),
                 ),
               ),
