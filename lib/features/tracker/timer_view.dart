@@ -158,6 +158,17 @@ class TimerController extends ChangeNotifier {
     return result;
   }
 
+  /// Snap a running timer's elapsed back to wall-clock time (see
+  /// [TimerStore.resyncElapsed]). The shell calls this on app resume so a
+  /// session that kept "running" while the OS suspended us doesn't undercount
+  /// the locked/slept interval. A no-op when nothing is running; repaints so
+  /// the counter jumps to the corrected value.
+  Future<void> resyncElapsed() async {
+    if (!_store.session.isRunning) return;
+    await _store.resyncElapsed(now: DateTime.now());
+    notifyListeners();
+  }
+
   void _startTicker() {
     _ticker?.cancel();
     _ticker = Timer.periodic(const Duration(seconds: 1), (_) {

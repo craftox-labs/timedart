@@ -104,6 +104,41 @@ void main() {
     expect(recovered.session.elapsed, 8);
   });
 
+  test('resyncElapsed snaps a running timer back to wall-clock after a suspend', () async {
+    final store = TimerStore(db);
+    await store.start(projectId, taskId, now: t0);
+    // The UI ticked a few seconds, THEN the OS suspended us (Android lock): the
+    // ticker stops firing, so elapsed stalls at 3 while 120s of wall time pass.
+    for (var i = 0; i < 3; i++) {
+      store.tick();
+    }
+    expect(store.session.elapsed, 3, reason: 'ticker froze while suspended');
+
+    // On resume the shell re-derives from runningSince: 120s truly elapsed.
+    await store.resyncElapsed(now: t0.add(const Duration(seconds: 120)));
+    expect(store.session.elapsed, 120);
+    expect(store.session.isRunning, isTrue);
+
+    // A finish right after resume records the corrected duration, not the 3
+    // counted ticks.
+    final finished = await store.finish(now: t0.add(const Duration(seconds: 120)));
+    expect(finished!.seconds, 120);
+  });
+
+  test('resyncElapsed is a no-op while paused (frozen time is already correct)', () async {
+    final store = TimerStore(db);
+    await store.start(projectId, taskId, now: t0);
+    for (var i = 0; i < 5; i++) {
+      store.tick();
+    }
+    await store.pause(now: t0.add(const Duration(seconds: 5)));
+
+    // Hours later a resume fires; a paused timer must not gain the idle gap.
+    await store.resyncElapsed(now: t0.add(const Duration(hours: 2)));
+    expect(store.session.elapsed, 5);
+    expect(store.session.isRunning, isFalse);
+  });
+
   test('finish writes the TimeEntry and tombstones the active-timer row', () async {
     final store = TimerStore(db);
     await store.start(projectId, taskId, now: t0);
