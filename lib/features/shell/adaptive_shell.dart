@@ -893,14 +893,23 @@ class _AdaptiveShellState extends State<AdaptiveShell>
   // its foreground trigger and the controller throttles either way.
   void _syncOnInteraction() => _sync?.requestSync(SyncTrigger.interaction);
 
+  // Drop keyboard focus before a narrow view switch. Dismissing the IME with the
+  // Android nav bar hides the keyboard but leaves the TextField focused, so the
+  // next view swap re-summons it over the fresh page. Unfocusing the primary
+  // node severs the input connection so it can't reappear. Narrow-only paths
+  // (panel open/close), so wide keyboard-nav focus is untouched.
+  void _dismissKeyboard() => FocusManager.instance.primaryFocus?.unfocus();
+
   // ── Narrow list-panel sheet (open/close + drag settle) ──────────────
   void _openPanel() {
+    _dismissKeyboard();
     setState(() => _panelOpen = true);
     _sheetCtrl.animateTo(1, curve: Curves.easeOutCubic);
     _syncOnInteraction();
   }
 
   void _closePanel() {
+    _dismissKeyboard();
     setState(() => _panelOpen = false);
     _sheetCtrl.animateBack(0, curve: Curves.easeOutCubic);
   }
