@@ -34,11 +34,68 @@ extension DeltaSyncQueries on AppDatabase {
   // ── Outbox (dirty-tracker) ─────────────────────────────────────────────────
 
   /// The row ids queued for [table] in the outbox — the push set for this table.
+  /// Quarantined rows (permanently rejected, see [quarantineOutboxRow]) are
+  /// excluded: they'd fail identically every pass, so re-pushing them only
+  /// wedges sync. They rejoin the push set when edited again (which clears the
+  /// quarantine via [AppDatabase.markDirtyForSync]).
   Future<List<String>> outboxRowIds(String table) => (selectOnly(syncOutbox)
         ..addColumns([syncOutbox.rowId])
-        ..where(syncOutbox.targetTable.equals(table)))
+        ..where(syncOutbox.targetTable.equals(table) &
+            syncOutbox.quarantinedAt.isNull()))
       .map((r) => r.read(syncOutbox.rowId)!)
       .get();
+
+  /// Quarantine a permanently-rejected outbox row (#318): it stays in the
+  /// outbox but is excluded from [outboxRowIds], so one poison row can't wedge
+  /// every pass. Records the failure time + [error] (for the details dialog).
+  ///
+  /// [queuedBefore] guards the same TOCTOU race as [clearOutbox]: only
+  /// quarantine a row still queued as of the pass snapshot. A concurrent
+  /// re-edit during the network round-trip re-enqueues the row with a fresh
+  /// `queuedAt` (and clears any quarantine); without the guard we'd wrongly
+  /// re-quarantine that newer, unpushed state. Omit it to quarantine
+  /// unconditionally (tests).
+  Future<void> quarantineOutboxRow(
+    String table,
+    String id,
+    String error, {
+    DateTime? queuedBefore,
+  }) async {
+    await (update(syncOutbox)
+          ..where((o) {
+            final base = o.targetTable.equals(table) & o.rowId.equals(id);
+            return queuedBefore == null
+                ? base
+                : base & o.queuedAt.isSmallerThanValue(queuedBefore);
+          }))
+        .write(SyncOutboxCompanion(
+      quarantinedAt: Value(DateTime.now()),
+      lastError: Value(error),
+    ));
+  }
+
+  /// How many rows are currently quarantined (stuck) across all tables —
+  /// surfaced to the maintainer as "N rows couldn't sync".
+  Future<int> quarantinedOutboxCount() async =>
+      (await (selectOnly(syncOutbox)
+                ..addColumns([syncOutbox.rowId])
+                ..where(syncOutbox.quarantinedAt.isNotNull()))
+              .get())
+          .length;
+
+  /// The quarantined rows `(table, rowId, error)`, oldest first, for the Sync
+  /// details dialog.
+  Future<List<({String table, String rowId, String? error})>>
+      quarantinedOutboxRows() async {
+    final rows = await (select(syncOutbox)
+          ..where((o) => o.quarantinedAt.isNotNull())
+          ..orderBy([(o) => OrderingTerm(expression: o.quarantinedAt)]))
+        .get();
+    return [
+      for (final r in rows)
+        (table: r.targetTable, rowId: r.rowId, error: r.lastError),
+    ];
+  }
 
   /// Clear the outbox entries for [table]/[ids] after a successful push. Partial
   /// failure just leaves the rest queued for the next pass.

@@ -244,6 +244,19 @@ class SyncOutbox extends Table {
   TextColumn get rowId => text()();
   DateTimeColumn get queuedAt =>
       dateTime().clientDefault(() => DateTime.now())();
+  // A permanently-rejected row (RLS 42501, a NOT-NULL/unique/data-type
+  // constraint — SQLSTATE class 22/23/42) is *quarantined* rather than retried
+  // every pass: set to the failure time, and excluded from the push set
+  // ([DeltaSyncQueries.outboxRowIds]) while non-null. Without this one poison
+  // row would wedge sync forever, because `SyncController` only backs off the
+  // interval — it never gives up on a row (#318). Editing the row again
+  // re-enqueues it (see [markDirtyForSync]), clearing this so the fixed row
+  // gets another try. Null = not quarantined (the normal case). Device-local
+  // like the rest of this table; never synced.
+  DateTimeColumn get quarantinedAt => dateTime().nullable()();
+  // The error that quarantined the row (SQLSTATE + message), shown in the Sync
+  // details dialog so the maintainer can see why it stuck.
+  TextColumn get lastError => text().nullable()();
   @override
   Set<Column> get primaryKey => {targetTable, rowId};
 }
@@ -371,6 +384,12 @@ class AppDatabase extends _$AppDatabase {
           targetTable: Value(tableName),
           rowId: Value(id),
           queuedAt: Value(DateTime.now()),
+          // Re-enqueuing a row un-quarantines it: a fresh edit is a new attempt,
+          // so a previously-poison row (now presumably fixed) is retried instead
+          // of staying parked forever (#318). insertOnConflictUpdate overwrites
+          // these, so an ordinary (never-quarantined) row is unaffected.
+          quarantinedAt: const Value(null),
+          lastError: const Value(null),
         ),
     ];
     if (rows.isEmpty) return;
@@ -380,7 +399,7 @@ class AppDatabase extends _$AppDatabase {
   /// The schema version this build ships with. The single source of truth for
   /// both drift's migration ladder and the CLI's schema-version guard (which
   /// refuses to open a DB whose on-disk `user_version` differs from this).
-  static const int latestSchemaVersion = 21;
+  static const int latestSchemaVersion = 22;
 
   @override
   int get schemaVersion => latestSchemaVersion;
@@ -1050,6 +1069,32 @@ class AppDatabase extends _$AppDatabase {
           variables: [Variable.withString(projects.actualTableName)],
         ).get()).isNotEmpty;
         if (exists) await m.alterTable(TableMigration(projects));
+      }
+      // v21 → v22: poison-row quarantine (#318). Add nullable `quarantined_at`
+      // and `last_error` to the device-local `sync_outbox`, so a permanently-
+      // rejected push (RLS / NOT-NULL / unique / data-type — SQLSTATE 22/23/42)
+      // is parked instead of re-pushed every pass and wedging all sync. Additive
+      // columns on a table created at v18; add-if-missing (a partial or hand-
+      // built test schema may reach here without the table, or already carry the
+      // columns). The outbox is never synced, so this is device-local only.
+      if (from < 22) {
+        final exists = (await customSelect(
+          "SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?",
+          variables: [Variable.withString(syncOutbox.actualTableName)],
+        ).get()).isNotEmpty;
+        if (exists) {
+          final names = (await customSelect(
+            'PRAGMA table_info(${syncOutbox.actualTableName})',
+          ).get())
+              .map((r) => r.read<String>('name'))
+              .toSet();
+          if (!names.contains(syncOutbox.quarantinedAt.name)) {
+            await m.addColumn(syncOutbox, syncOutbox.quarantinedAt);
+          }
+          if (!names.contains(syncOutbox.lastError.name)) {
+            await m.addColumn(syncOutbox, syncOutbox.lastError);
+          }
+        }
       }
     },
     beforeOpen: (details) async {
