@@ -596,6 +596,9 @@ class _AdaptiveShellState extends State<AdaptiveShell>
     final userId = auth.currentUserId;
     final email = auth.currentUserEmail;
     final orgId = await widget.db.syncSetting(kSyncOrgId);
+    // Rows the server permanently rejected and we've parked (#318) — surfaced so
+    // the maintainer can see what stuck and why (editing the row retries it).
+    final quarantined = await widget.db.quarantinedOutboxRows();
     if (!mounted) return;
     final lastSynced = sync.lastSyncedAt;
     final identity = userId == null ? 'no' : (email ?? 'anonymous');
@@ -607,6 +610,13 @@ class _AdaptiveShellState extends State<AdaptiveShell>
       ('Last synced', lastSynced == null ? 'never' : '$lastSynced'),
       ('Last result', sync.lastResult?.toString() ?? '—'),
       if (sync.lastError != null) ('Last error', '${sync.lastError}'),
+      if (quarantined.isNotEmpty)
+        (
+          "Couldn't sync",
+          '${quarantined.length} row(s) rejected — edit them to retry',
+        ),
+      for (final q in quarantined)
+        ('  · ${q.table}/${q.rowId}', q.error ?? 'rejected'),
     ];
     await showDialog<void>(
       context: context,

@@ -6464,8 +6464,37 @@ class $SyncOutboxTable extends SyncOutbox
     requiredDuringInsert: false,
     clientDefault: () => DateTime.now(),
   );
+  static const VerificationMeta _quarantinedAtMeta = const VerificationMeta(
+    'quarantinedAt',
+  );
   @override
-  List<GeneratedColumn> get $columns => [targetTable, rowId, queuedAt];
+  late final GeneratedColumn<DateTime> quarantinedAt =
+      GeneratedColumn<DateTime>(
+        'quarantined_at',
+        aliasedName,
+        true,
+        type: DriftSqlType.dateTime,
+        requiredDuringInsert: false,
+      );
+  static const VerificationMeta _lastErrorMeta = const VerificationMeta(
+    'lastError',
+  );
+  @override
+  late final GeneratedColumn<String> lastError = GeneratedColumn<String>(
+    'last_error',
+    aliasedName,
+    true,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+  );
+  @override
+  List<GeneratedColumn> get $columns => [
+    targetTable,
+    rowId,
+    queuedAt,
+    quarantinedAt,
+    lastError,
+  ];
   @override
   String get aliasedName => _alias ?? actualTableName;
   @override
@@ -6503,6 +6532,21 @@ class $SyncOutboxTable extends SyncOutbox
         queuedAt.isAcceptableOrUnknown(data['queued_at']!, _queuedAtMeta),
       );
     }
+    if (data.containsKey('quarantined_at')) {
+      context.handle(
+        _quarantinedAtMeta,
+        quarantinedAt.isAcceptableOrUnknown(
+          data['quarantined_at']!,
+          _quarantinedAtMeta,
+        ),
+      );
+    }
+    if (data.containsKey('last_error')) {
+      context.handle(
+        _lastErrorMeta,
+        lastError.isAcceptableOrUnknown(data['last_error']!, _lastErrorMeta),
+      );
+    }
     return context;
   }
 
@@ -6524,6 +6568,14 @@ class $SyncOutboxTable extends SyncOutbox
         DriftSqlType.dateTime,
         data['${effectivePrefix}queued_at'],
       )!,
+      quarantinedAt: attachedDatabase.typeMapping.read(
+        DriftSqlType.dateTime,
+        data['${effectivePrefix}quarantined_at'],
+      ),
+      lastError: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}last_error'],
+      ),
     );
   }
 
@@ -6537,10 +6589,14 @@ class SyncOutboxData extends DataClass implements Insertable<SyncOutboxData> {
   final String targetTable;
   final String rowId;
   final DateTime queuedAt;
+  final DateTime? quarantinedAt;
+  final String? lastError;
   const SyncOutboxData({
     required this.targetTable,
     required this.rowId,
     required this.queuedAt,
+    this.quarantinedAt,
+    this.lastError,
   });
   @override
   Map<String, Expression> toColumns(bool nullToAbsent) {
@@ -6548,6 +6604,12 @@ class SyncOutboxData extends DataClass implements Insertable<SyncOutboxData> {
     map['target_table'] = Variable<String>(targetTable);
     map['row_id'] = Variable<String>(rowId);
     map['queued_at'] = Variable<DateTime>(queuedAt);
+    if (!nullToAbsent || quarantinedAt != null) {
+      map['quarantined_at'] = Variable<DateTime>(quarantinedAt);
+    }
+    if (!nullToAbsent || lastError != null) {
+      map['last_error'] = Variable<String>(lastError);
+    }
     return map;
   }
 
@@ -6556,6 +6618,12 @@ class SyncOutboxData extends DataClass implements Insertable<SyncOutboxData> {
       targetTable: Value(targetTable),
       rowId: Value(rowId),
       queuedAt: Value(queuedAt),
+      quarantinedAt: quarantinedAt == null && nullToAbsent
+          ? const Value.absent()
+          : Value(quarantinedAt),
+      lastError: lastError == null && nullToAbsent
+          ? const Value.absent()
+          : Value(lastError),
     );
   }
 
@@ -6568,6 +6636,8 @@ class SyncOutboxData extends DataClass implements Insertable<SyncOutboxData> {
       targetTable: serializer.fromJson<String>(json['targetTable']),
       rowId: serializer.fromJson<String>(json['rowId']),
       queuedAt: serializer.fromJson<DateTime>(json['queuedAt']),
+      quarantinedAt: serializer.fromJson<DateTime?>(json['quarantinedAt']),
+      lastError: serializer.fromJson<String?>(json['lastError']),
     );
   }
   @override
@@ -6577,6 +6647,8 @@ class SyncOutboxData extends DataClass implements Insertable<SyncOutboxData> {
       'targetTable': serializer.toJson<String>(targetTable),
       'rowId': serializer.toJson<String>(rowId),
       'queuedAt': serializer.toJson<DateTime>(queuedAt),
+      'quarantinedAt': serializer.toJson<DateTime?>(quarantinedAt),
+      'lastError': serializer.toJson<String?>(lastError),
     };
   }
 
@@ -6584,10 +6656,16 @@ class SyncOutboxData extends DataClass implements Insertable<SyncOutboxData> {
     String? targetTable,
     String? rowId,
     DateTime? queuedAt,
+    Value<DateTime?> quarantinedAt = const Value.absent(),
+    Value<String?> lastError = const Value.absent(),
   }) => SyncOutboxData(
     targetTable: targetTable ?? this.targetTable,
     rowId: rowId ?? this.rowId,
     queuedAt: queuedAt ?? this.queuedAt,
+    quarantinedAt: quarantinedAt.present
+        ? quarantinedAt.value
+        : this.quarantinedAt,
+    lastError: lastError.present ? lastError.value : this.lastError,
   );
   SyncOutboxData copyWithCompanion(SyncOutboxCompanion data) {
     return SyncOutboxData(
@@ -6596,6 +6674,10 @@ class SyncOutboxData extends DataClass implements Insertable<SyncOutboxData> {
           : this.targetTable,
       rowId: data.rowId.present ? data.rowId.value : this.rowId,
       queuedAt: data.queuedAt.present ? data.queuedAt.value : this.queuedAt,
+      quarantinedAt: data.quarantinedAt.present
+          ? data.quarantinedAt.value
+          : this.quarantinedAt,
+      lastError: data.lastError.present ? data.lastError.value : this.lastError,
     );
   }
 
@@ -6604,37 +6686,48 @@ class SyncOutboxData extends DataClass implements Insertable<SyncOutboxData> {
     return (StringBuffer('SyncOutboxData(')
           ..write('targetTable: $targetTable, ')
           ..write('rowId: $rowId, ')
-          ..write('queuedAt: $queuedAt')
+          ..write('queuedAt: $queuedAt, ')
+          ..write('quarantinedAt: $quarantinedAt, ')
+          ..write('lastError: $lastError')
           ..write(')'))
         .toString();
   }
 
   @override
-  int get hashCode => Object.hash(targetTable, rowId, queuedAt);
+  int get hashCode =>
+      Object.hash(targetTable, rowId, queuedAt, quarantinedAt, lastError);
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
       (other is SyncOutboxData &&
           other.targetTable == this.targetTable &&
           other.rowId == this.rowId &&
-          other.queuedAt == this.queuedAt);
+          other.queuedAt == this.queuedAt &&
+          other.quarantinedAt == this.quarantinedAt &&
+          other.lastError == this.lastError);
 }
 
 class SyncOutboxCompanion extends UpdateCompanion<SyncOutboxData> {
   final Value<String> targetTable;
   final Value<String> rowId;
   final Value<DateTime> queuedAt;
+  final Value<DateTime?> quarantinedAt;
+  final Value<String?> lastError;
   final Value<int> rowid;
   const SyncOutboxCompanion({
     this.targetTable = const Value.absent(),
     this.rowId = const Value.absent(),
     this.queuedAt = const Value.absent(),
+    this.quarantinedAt = const Value.absent(),
+    this.lastError = const Value.absent(),
     this.rowid = const Value.absent(),
   });
   SyncOutboxCompanion.insert({
     required String targetTable,
     required String rowId,
     this.queuedAt = const Value.absent(),
+    this.quarantinedAt = const Value.absent(),
+    this.lastError = const Value.absent(),
     this.rowid = const Value.absent(),
   }) : targetTable = Value(targetTable),
        rowId = Value(rowId);
@@ -6642,12 +6735,16 @@ class SyncOutboxCompanion extends UpdateCompanion<SyncOutboxData> {
     Expression<String>? targetTable,
     Expression<String>? rowId,
     Expression<DateTime>? queuedAt,
+    Expression<DateTime>? quarantinedAt,
+    Expression<String>? lastError,
     Expression<int>? rowid,
   }) {
     return RawValuesInsertable({
       if (targetTable != null) 'target_table': targetTable,
       if (rowId != null) 'row_id': rowId,
       if (queuedAt != null) 'queued_at': queuedAt,
+      if (quarantinedAt != null) 'quarantined_at': quarantinedAt,
+      if (lastError != null) 'last_error': lastError,
       if (rowid != null) 'rowid': rowid,
     });
   }
@@ -6656,12 +6753,16 @@ class SyncOutboxCompanion extends UpdateCompanion<SyncOutboxData> {
     Value<String>? targetTable,
     Value<String>? rowId,
     Value<DateTime>? queuedAt,
+    Value<DateTime?>? quarantinedAt,
+    Value<String?>? lastError,
     Value<int>? rowid,
   }) {
     return SyncOutboxCompanion(
       targetTable: targetTable ?? this.targetTable,
       rowId: rowId ?? this.rowId,
       queuedAt: queuedAt ?? this.queuedAt,
+      quarantinedAt: quarantinedAt ?? this.quarantinedAt,
+      lastError: lastError ?? this.lastError,
       rowid: rowid ?? this.rowid,
     );
   }
@@ -6678,6 +6779,12 @@ class SyncOutboxCompanion extends UpdateCompanion<SyncOutboxData> {
     if (queuedAt.present) {
       map['queued_at'] = Variable<DateTime>(queuedAt.value);
     }
+    if (quarantinedAt.present) {
+      map['quarantined_at'] = Variable<DateTime>(quarantinedAt.value);
+    }
+    if (lastError.present) {
+      map['last_error'] = Variable<String>(lastError.value);
+    }
     if (rowid.present) {
       map['rowid'] = Variable<int>(rowid.value);
     }
@@ -6690,6 +6797,8 @@ class SyncOutboxCompanion extends UpdateCompanion<SyncOutboxData> {
           ..write('targetTable: $targetTable, ')
           ..write('rowId: $rowId, ')
           ..write('queuedAt: $queuedAt, ')
+          ..write('quarantinedAt: $quarantinedAt, ')
+          ..write('lastError: $lastError, ')
           ..write('rowid: $rowid')
           ..write(')'))
         .toString();
@@ -11135,6 +11244,8 @@ typedef $$SyncOutboxTableCreateCompanionBuilder =
       required String targetTable,
       required String rowId,
       Value<DateTime> queuedAt,
+      Value<DateTime?> quarantinedAt,
+      Value<String?> lastError,
       Value<int> rowid,
     });
 typedef $$SyncOutboxTableUpdateCompanionBuilder =
@@ -11142,6 +11253,8 @@ typedef $$SyncOutboxTableUpdateCompanionBuilder =
       Value<String> targetTable,
       Value<String> rowId,
       Value<DateTime> queuedAt,
+      Value<DateTime?> quarantinedAt,
+      Value<String?> lastError,
       Value<int> rowid,
     });
 
@@ -11166,6 +11279,16 @@ class $$SyncOutboxTableFilterComposer
 
   ColumnFilters<DateTime> get queuedAt => $composableBuilder(
     column: $table.queuedAt,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<DateTime> get quarantinedAt => $composableBuilder(
+    column: $table.quarantinedAt,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get lastError => $composableBuilder(
+    column: $table.lastError,
     builder: (column) => ColumnFilters(column),
   );
 }
@@ -11193,6 +11316,16 @@ class $$SyncOutboxTableOrderingComposer
     column: $table.queuedAt,
     builder: (column) => ColumnOrderings(column),
   );
+
+  ColumnOrderings<DateTime> get quarantinedAt => $composableBuilder(
+    column: $table.quarantinedAt,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get lastError => $composableBuilder(
+    column: $table.lastError,
+    builder: (column) => ColumnOrderings(column),
+  );
 }
 
 class $$SyncOutboxTableAnnotationComposer
@@ -11214,6 +11347,14 @@ class $$SyncOutboxTableAnnotationComposer
 
   GeneratedColumn<DateTime> get queuedAt =>
       $composableBuilder(column: $table.queuedAt, builder: (column) => column);
+
+  GeneratedColumn<DateTime> get quarantinedAt => $composableBuilder(
+    column: $table.quarantinedAt,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<String> get lastError =>
+      $composableBuilder(column: $table.lastError, builder: (column) => column);
 }
 
 class $$SyncOutboxTableTableManager
@@ -11250,11 +11391,15 @@ class $$SyncOutboxTableTableManager
                 Value<String> targetTable = const Value.absent(),
                 Value<String> rowId = const Value.absent(),
                 Value<DateTime> queuedAt = const Value.absent(),
+                Value<DateTime?> quarantinedAt = const Value.absent(),
+                Value<String?> lastError = const Value.absent(),
                 Value<int> rowid = const Value.absent(),
               }) => SyncOutboxCompanion(
                 targetTable: targetTable,
                 rowId: rowId,
                 queuedAt: queuedAt,
+                quarantinedAt: quarantinedAt,
+                lastError: lastError,
                 rowid: rowid,
               ),
           createCompanionCallback:
@@ -11262,11 +11407,15 @@ class $$SyncOutboxTableTableManager
                 required String targetTable,
                 required String rowId,
                 Value<DateTime> queuedAt = const Value.absent(),
+                Value<DateTime?> quarantinedAt = const Value.absent(),
+                Value<String?> lastError = const Value.absent(),
                 Value<int> rowid = const Value.absent(),
               }) => SyncOutboxCompanion.insert(
                 targetTable: targetTable,
                 rowId: rowId,
                 queuedAt: queuedAt,
+                quarantinedAt: quarantinedAt,
+                lastError: lastError,
                 rowid: rowid,
               ),
           withReferenceMapper: (p0) => p0

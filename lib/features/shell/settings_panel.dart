@@ -363,6 +363,12 @@ class _SettingsPanelState extends State<SettingsPanel> {
     if (c == null) return '';
     if (c.phase == SyncPhase.syncing) return ' · syncing…';
     if (c.lastError != null) return ' · offline';
+    final quarantined = c.lastResult?.quarantined ?? 0;
+    if (quarantined > 0) {
+      return quarantined == 1
+          ? " · 1 row couldn't sync"
+          : " · $quarantined rows couldn't sync";
+    }
     if (c.lastResult?.needsSignIn ?? false) return ' · sign in';
     if (c.lastResult?.notEntitled ?? false) return ' · free (local-only)';
     final at = c.lastSyncedAt;

@@ -30,6 +30,87 @@ import 'package:timedart/data/sync/delta/time_entry_wire.dart';
 /// The free (local-only) plan value in `orgs.plan`; anything else is entitled.
 const String kFreePlan = 'free';
 
+/// Whether [error] is a *permanent* push rejection — one that will fail
+/// identically no matter how many times the same row is re-pushed (#318). Only
+/// these get a row quarantined; everything else is treated as transient and
+/// left queued to retry.
+///
+/// Permanent = a Postgres error in SQLSTATE class 22 (data exception, e.g. bad
+/// type/encoding), 23 (integrity constraint — NOT NULL 23502, unique 23505, FK
+/// 23503), or 42 (syntax/access rule — RLS row-security is 42501). The default
+/// for anything else — network drops, timeouts, 5xx, JWT/auth (`PGRST*`),
+/// unknown codes — is transient, so the conservative direction holds: we never
+/// quarantine a row that might yet succeed, we only ever park one we're sure
+/// the server keeps rejecting.
+bool isPermanentSyncError(Object error) {
+  if (error is PostgrestException) {
+    final code = error.code;
+    if (code == null || code.length < 2) return false;
+    final cls = code.substring(0, 2);
+    return cls == '22' || cls == '23' || cls == '42';
+  }
+  return false;
+}
+
+/// A compact one-line description of a push failure (SQLSTATE + message) for the
+/// quarantine record shown in the Sync details dialog.
+String describeSyncError(Object error) {
+  if (error is PostgrestException) {
+    return [error.code, error.message]
+        .where((s) => s != null && s.isNotEmpty)
+        .join(' ');
+  }
+  return error.toString();
+}
+
+/// Pushes the rows for one table, isolating poison rows so a single
+/// permanently-rejected row can't wedge the whole pass (#318). Returns how many
+/// rows pushed and how many were quarantined this call.
+///
+/// Fast path: one batch upsert via [pushBatch], then clear the outbox. On a
+/// *permanent* batch rejection (the whole upsert 400s on one bad row) it can't
+/// tell which row is at fault, so it retries **row by row**: good rows clear,
+/// permanently-rejected rows quarantine (dropped from the push set until
+/// re-edited). A *transient* error — at batch or row level — rethrows so the
+/// caller aborts the pass and leaves everything queued for the next retry (the
+/// outbox is the durable record; nothing is lost).
+///
+/// Free function (not a method) purely so it's unit-testable without a live
+/// Supabase client: the service's [SyncTransport]/auth resolve the Supabase
+/// singleton eagerly, but this takes a plain [pushBatch] closure.
+Future<({int pushed, int quarantined})> pushWithQuarantine(
+  AppDatabase db,
+  Future<void> Function(String table, List<Map<String, dynamic>> rows) pushBatch,
+  String table,
+  List<String> ids,
+  List<Map<String, dynamic>> rows,
+  DateTime snapshot,
+) async {
+  try {
+    await pushBatch(table, rows);
+    await db.clearOutbox(table, ids, queuedBefore: snapshot);
+    return (pushed: rows.length, quarantined: 0);
+  } catch (e) {
+    if (!isPermanentSyncError(e)) rethrow;
+    var pushed = 0;
+    var quarantined = 0;
+    for (final row in rows) {
+      final id = row['id'] as String;
+      try {
+        await pushBatch(table, [row]);
+        await db.clearOutbox(table, [id], queuedBefore: snapshot);
+        pushed++;
+      } catch (rowError) {
+        if (!isPermanentSyncError(rowError)) rethrow;
+        await db.quarantineOutboxRow(table, id, describeSyncError(rowError),
+            queuedBefore: snapshot);
+        quarantined++;
+      }
+    }
+    return (pushed: pushed, quarantined: quarantined);
+  }
+}
+
 /// What one sync pass did — surfaced to the "Sync now" UI and logs. Counts are
 /// aggregated across all four tables.
 class SyncResult {
@@ -41,6 +122,12 @@ class SyncResult {
 
   /// Rows that won LWW and were written locally.
   final int applied;
+
+  /// Rows currently quarantined (permanently rejected — RLS/constraint) and so
+  /// excluded from the push set until edited again (#318). A total across all
+  /// tables, read at the end of the pass — non-zero means "N rows couldn't
+  /// sync" and stays non-zero across passes until the offending rows are fixed.
+  final int quarantined;
 
   /// Non-null when the pass did no work: why (e.g. `not entitled`).
   final String? skippedReason;
@@ -59,6 +146,7 @@ class SyncResult {
     this.pushed = 0,
     this.pulled = 0,
     this.applied = 0,
+    this.quarantined = 0,
     this.skippedReason,
     this.notEntitled = false,
     this.needsSignIn = false,
@@ -68,6 +156,7 @@ class SyncResult {
       : pushed = 0,
         pulled = 0,
         applied = 0,
+        quarantined = 0,
         skippedReason = reason,
         notEntitled = false,
         needsSignIn = false;
@@ -77,6 +166,7 @@ class SyncResult {
       : pushed = 0,
         pulled = 0,
         applied = 0,
+        quarantined = 0,
         skippedReason = 'not signed in',
         notEntitled = false,
         needsSignIn = true;
@@ -87,6 +177,7 @@ class SyncResult {
       : pushed = 0,
         pulled = 0,
         applied = 0,
+        quarantined = 0,
         skippedReason = 'not entitled (org plan = free)',
         notEntitled = true,
         needsSignIn = false;
@@ -96,7 +187,8 @@ class SyncResult {
   @override
   String toString() => skippedReason != null
       ? 'SyncResult(skipped: $skippedReason)'
-      : 'SyncResult(pushed: $pushed, pulled: $pulled, applied: $applied)';
+      : 'SyncResult(pushed: $pushed, pulled: $pulled, applied: $applied'
+          '${quarantined > 0 ? ', quarantined: $quarantined' : ''})';
 }
 
 class DeltaSyncService {
@@ -140,15 +232,17 @@ class DeltaSyncService {
     await _auth.resolveOrgAndAdopt();
 
     // Push (order is cosmetic — the server has no FKs). Each table's outbox is
-    // the push set; cleared on ack.
+    // the push set; cleared on ack. A permanently-rejected row is quarantined
+    // inside _push (so one poison row can't skip the rest of the push or the
+    // pull); a transient error still propagates and aborts the pass.
     var pushed = 0;
-    pushed += await _push(kTableClients, _wireClients);
-    pushed += await _push(kTableProjects, _wireProjects);
-    pushed += await _push(kTableTasks, _wireTasks);
-    pushed += await _push(kTableTimeEntries, _wireTimeEntries);
-    pushed += await _push(kTableTemplates, _wireTemplates);
-    pushed += await _push(kTableProfiles, _wireProfiles);
-    pushed += await _push(kTableActiveTimers, _wireActiveTimers);
+    pushed += (await _push(kTableClients, _wireClients)).pushed;
+    pushed += (await _push(kTableProjects, _wireProjects)).pushed;
+    pushed += (await _push(kTableTasks, _wireTasks)).pushed;
+    pushed += (await _push(kTableTimeEntries, _wireTimeEntries)).pushed;
+    pushed += (await _push(kTableTemplates, _wireTemplates)).pushed;
+    pushed += (await _push(kTableProfiles, _wireProfiles)).pushed;
+    pushed += (await _push(kTableActiveTimers, _wireActiveTimers)).pushed;
 
     // Pull + apply parent-first so the local FK constraints hold on insert.
     var pulled = 0;
@@ -170,7 +264,15 @@ class DeltaSyncService {
       applied += a;
     }
 
-    return SyncResult(pushed: pushed, pulled: pulled, applied: applied);
+    // Read the standing quarantine total (not just this pass's new ones) so the
+    // status stays "N rows couldn't sync" across passes until they're fixed.
+    final quarantined = await _db.quarantinedOutboxCount();
+    return SyncResult(
+      pushed: pushed,
+      pulled: pulled,
+      applied: applied,
+      quarantined: quarantined,
+    );
   }
 
   /// Whether the account's org is on a paid plan. RLS scopes `orgs` to the
@@ -183,10 +285,13 @@ class DeltaSyncService {
 
   // ── Push ────────────────────────────────────────────────────────────────
   // Read the table's outbox → fetch the current state of those rows (tombstones
-  // included) → upsert → clear the outbox for exactly the ids read. Partial
-  // failure throws before the clear, so nothing is lost — it re-pushes next pass.
+  // included) → upsert → clear the outbox for exactly the ids read. A transient
+  // failure throws before the clear, so nothing is lost — it re-pushes next
+  // pass. A *permanent* rejection is isolated per-row and the offender(s)
+  // quarantined (see [pushWithQuarantine], #318) so one poison row can't wedge
+  // every future pass.
 
-  Future<int> _push(
+  Future<({int pushed, int quarantined})> _push(
     String table,
     Future<List<Map<String, dynamic>>> Function(List<String>) buildWire,
   ) async {
@@ -195,11 +300,11 @@ class DeltaSyncService {
     // queuedAt past the snapshot) is NOT cleared — it pushes next pass.
     final snapshot = DateTime.now();
     final ids = await _db.outboxRowIds(table);
-    if (ids.isEmpty) return 0;
+    if (ids.isEmpty) return (pushed: 0, quarantined: 0);
     final rows = await buildWire(ids);
-    await _transport.pushRows(table, rows);
-    await _db.clearOutbox(table, ids, queuedBefore: snapshot);
-    return rows.length;
+    if (rows.isEmpty) return (pushed: 0, quarantined: 0);
+    return pushWithQuarantine(
+        _db, _transport.pushRows, table, ids, rows, snapshot);
   }
 
   Future<List<Map<String, dynamic>>> _wireClients(List<String> ids) async =>
