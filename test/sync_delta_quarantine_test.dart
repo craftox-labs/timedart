@@ -34,6 +34,19 @@ void main() {
       expect(isPermanentSyncError(Exception('socket')), isFalse);
     });
 
+    test('HTTP-status fallback codes are NOT mistaken for SQLSTATE classes', () {
+      // postgrest sets code = '${response.statusCode}' when the error body
+      // carries no Postgres code. A real SQLSTATE is 5 chars; these 3-digit
+      // HTTP statuses share a class prefix but must stay transient — most
+      // importantly 429 (rate-limited), which shares "42" with the RLS class.
+      expect(isPermanentSyncError(pg('429')), isFalse); // too many requests
+      expect(isPermanentSyncError(pg('423')), isFalse); // locked
+      expect(isPermanentSyncError(pg('425')), isFalse); // too early
+      expect(isPermanentSyncError(pg('422')), isFalse); // unprocessable
+      expect(isPermanentSyncError(pg('409')), isFalse); // conflict (bare HTTP)
+      expect(isPermanentSyncError(pg('500')), isFalse); // server error
+    });
+
     test('describeSyncError includes the SQLSTATE and message', () {
       final s = describeSyncError(pg('42501'));
       expect(s, contains('42501'));

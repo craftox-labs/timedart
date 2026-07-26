@@ -35,17 +35,29 @@ const String kFreePlan = 'free';
 /// these get a row quarantined; everything else is treated as transient and
 /// left queued to retry.
 ///
-/// Permanent = a Postgres error in SQLSTATE class 22 (data exception, e.g. bad
-/// type/encoding), 23 (integrity constraint — NOT NULL 23502, unique 23505, FK
-/// 23503), or 42 (syntax/access rule — RLS row-security is 42501). The default
-/// for anything else — network drops, timeouts, 5xx, JWT/auth (`PGRST*`),
-/// unknown codes — is transient, so the conservative direction holds: we never
-/// quarantine a row that might yet succeed, we only ever park one we're sure
-/// the server keeps rejecting.
+/// Permanent = a Postgres error whose SQLSTATE is in class 22 (data exception,
+/// e.g. bad type/encoding), 23 (integrity constraint — NOT NULL 23502, unique
+/// 23505, FK 23503), or 42 (syntax/access rule — RLS row-security is 42501).
+/// The default for anything else — network drops, timeouts, 5xx, JWT/auth
+/// (`PGRST*`), unknown codes — is transient, so the conservative direction
+/// holds: we never quarantine a row that might yet succeed, we only ever park
+/// one we're sure the server keeps rejecting.
+///
+/// A real SQLSTATE is always exactly 5 characters (2-char class + 3-char
+/// subclass). We require that length before trusting the class prefix, because
+/// `PostgrestException.code` is NOT always a SQLSTATE: when the error body
+/// carries no Postgres `code`, postgrest falls back to the HTTP status as a
+/// string (see postgrest_builder.dart `code: '${response.statusCode}'`). A
+/// 3-digit HTTP status like **429** (rate-limited — textbook transient) shares
+/// the "42" prefix with SQLSTATE class 42, so a bare-prefix check would wrongly
+/// quarantine a merely-throttled row. The `== 5` gate excludes every 3-digit
+/// HTTP fallback while keeping genuine constraint/RLS SQLSTATEs (which do ride
+/// in the Postgres error body). A permanent error that arrives as only an HTTP
+/// status stays "transient" here — the safe direction (retried, never parked).
 bool isPermanentSyncError(Object error) {
   if (error is PostgrestException) {
     final code = error.code;
-    if (code == null || code.length < 2) return false;
+    if (code == null || code.length != 5) return false;
     final cls = code.substring(0, 2);
     return cls == '22' || cls == '23' || cls == '42';
   }
@@ -56,9 +68,13 @@ bool isPermanentSyncError(Object error) {
 /// quarantine record shown in the Sync details dialog.
 String describeSyncError(Object error) {
   if (error is PostgrestException) {
-    return [error.code, error.message]
+    final parts = [error.code, error.message]
         .where((s) => s != null && s.isNotEmpty)
         .join(' ');
+    // Fall through to toString() if both code and message were empty, so a
+    // quarantine record is never a blank string (the details dialog's
+    // `?? 'rejected'` only fills in for null, not empty).
+    if (parts.isNotEmpty) return parts;
   }
   return error.toString();
 }
