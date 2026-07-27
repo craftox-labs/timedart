@@ -151,21 +151,36 @@ class DeltaAuthService {
     }
   }
 
-  /// Resolve this account's org_id, caching it in `app_settings`. Reads
-  /// `memberships` (RLS restricts the result to the caller's own membership, so
-  /// `limit 1` is the personal org). Returns the cached value without a network
-  /// round-trip on subsequent calls.
-  Future<String> resolveOrgId() async {
-    final cached = await _db.syncSetting(kSyncOrgId);
-    if (cached != null && cached.isNotEmpty) return cached;
-
+  /// Read this account's org_id straight from `memberships`, bypassing (and not
+  /// writing) the cache. RLS restricts the result to the caller's own
+  /// membership, so `limit 1` is the personal org.
+  ///
+  /// Split out from [resolveOrgId] so the stale-org recovery path (#340) can ask
+  /// the server what the org *actually* is without going through the cache it is
+  /// trying to disprove.
+  Future<String> fetchOrgId() async {
     final rows = await _client.from('memberships').select('org_id').limit(1);
     if (rows.isEmpty) {
       // The handle_new_user trigger creates the membership on sign-up; an empty
       // result means the session isn't fully established yet.
       throw const DeltaSyncException('no membership row for the current user');
     }
-    final orgId = rows.first['org_id'] as String;
+    return rows.first['org_id'] as String;
+  }
+
+  /// Resolve this account's org_id, caching it in `app_settings`. Returns the
+  /// cached value without a network round-trip on subsequent calls.
+  ///
+  /// The cache can outlive its validity (it's only dropped on account change, by
+  /// [AppDatabase.clearSyncIdentityState]). When it does, every push RLS-rejects
+  /// — so the push path treats a 42501 as the signal to re-resolve and re-home
+  /// (see [rehomeOnStaleOrg], #340), rather than this read second-guessing a
+  /// cache that is right ~every time.
+  Future<String> resolveOrgId() async {
+    final cached = await _db.syncSetting(kSyncOrgId);
+    if (cached != null && cached.isNotEmpty) return cached;
+
+    final orgId = await fetchOrgId();
     await _db.setSyncSetting(kSyncOrgId, orgId);
     return orgId;
   }
@@ -178,13 +193,7 @@ class DeltaAuthService {
   /// keeps their data, with no manual migration.
   Future<String> resolveOrgAndAdopt() async {
     final orgId = await resolveOrgId();
-    await _db.adoptOrphanClients(orgId);
-    await _db.adoptOrphanProjects(orgId);
-    await _db.adoptOrphanTasks(orgId);
-    await _db.adoptOrphanTimeEntries(orgId);
-    await _db.adoptOrphanActiveTimers(orgId); // #300
-    await _db.adoptOrphanTemplates(orgId); // #320
-    await _db.adoptOrphanProfiles(orgId); // #320
+    await _db.adoptAllTables(orgId);
     return orgId;
   }
 }

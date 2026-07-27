@@ -299,6 +299,23 @@ extension DeltaSyncQueries on AppDatabase {
       profiles, profiles.id, profiles.orgId, orgId,
       (o, now) => ProfilesCompanion(orgId: Value(o), updatedAt: Value(now)));
 
+  /// Adopt every content table onto [orgId] in one call. Named once so the
+  /// sign-in path ([DeltaAuthService.resolveOrgAndAdopt]) and the stale-org
+  /// recovery path ([rehomeOnStaleOrg], #340) can never drift apart — a table
+  /// missing from one of two hand-written lists would be a silent sync hole.
+  /// Returns the total rows claimed.
+  Future<int> adoptAllTables(String orgId) async {
+    var claimed = 0;
+    claimed += await adoptOrphanClients(orgId);
+    claimed += await adoptOrphanProjects(orgId);
+    claimed += await adoptOrphanTasks(orgId);
+    claimed += await adoptOrphanTimeEntries(orgId);
+    claimed += await adoptOrphanActiveTimers(orgId); // #300
+    claimed += await adoptOrphanTemplates(orgId); // #320
+    claimed += await adoptOrphanProfiles(orgId); // #320
+    return claimed;
+  }
+
   /// Shared adoption body. [companionFor] builds the table's companion from the
   /// (orgId, now) pair — the one per-table bit the generic can't express.
   Future<int> _adoptOrphans<T extends Table, R>(
