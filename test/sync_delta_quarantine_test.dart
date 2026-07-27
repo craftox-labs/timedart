@@ -153,7 +153,7 @@ void main() {
       final res = await pushWithQuarantine(
           db, ok, kTableClients, ids, wire(ids), future);
 
-      expect(res, (pushed: 2, quarantined: 0));
+      expect(res, (pushed: 2, quarantined: 0, rlsRejected: false));
       expect(calls, 1); // one batch, no per-row fallback
       expect(await db.outboxRowIds(kTableClients), isEmpty);
     });

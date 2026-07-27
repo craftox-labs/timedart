@@ -64,6 +64,17 @@ bool isPermanentSyncError(Object error) {
   return false;
 }
 
+/// Whether [error] is specifically an RLS row-security rejection (SQLSTATE
+/// 42501) — the server saying "this row's `org_id` isn't yours" (#340).
+///
+/// Narrower than [isPermanentSyncError] on purpose: a NOT-NULL or unique
+/// violation is a *row* problem, but a 42501 on a row we just stamped with the
+/// cached org is evidence the **cached org itself** may be wrong. See
+/// [rehomeOnStaleOrg]. The exact-match on the full 5-char SQLSTATE also keeps
+/// the HTTP-status fallback (`429` etc.) out, same as [isPermanentSyncError].
+bool isRlsRejection(Object error) =>
+    error is PostgrestException && error.code == '42501';
+
 /// A compact one-line description of a push failure (SQLSTATE + message) for the
 /// quarantine record shown in the Sync details dialog.
 String describeSyncError(Object error) {
@@ -94,7 +105,10 @@ String describeSyncError(Object error) {
 /// Free function (not a method) purely so it's unit-testable without a live
 /// Supabase client: the service's [SyncTransport]/auth resolve the Supabase
 /// singleton eagerly, but this takes a plain [pushBatch] closure.
-Future<({int pushed, int quarantined})> pushWithQuarantine(
+/// [rlsRejected] in the result reports whether any row was rejected with an RLS
+/// 42501 — the stale-cached-org signal the caller uses to re-resolve and re-home
+/// (#340).
+Future<({int pushed, int quarantined, bool rlsRejected})> pushWithQuarantine(
   AppDatabase db,
   Future<void> Function(String table, List<Map<String, dynamic>> rows) pushBatch,
   String table,
@@ -105,11 +119,12 @@ Future<({int pushed, int quarantined})> pushWithQuarantine(
   try {
     await pushBatch(table, rows);
     await db.clearOutbox(table, ids, queuedBefore: snapshot);
-    return (pushed: rows.length, quarantined: 0);
+    return (pushed: rows.length, quarantined: 0, rlsRejected: false);
   } catch (e) {
     if (!isPermanentSyncError(e)) rethrow;
     var pushed = 0;
     var quarantined = 0;
+    var rlsRejected = false;
     for (final row in rows) {
       final id = row['id'] as String;
       try {
@@ -118,13 +133,64 @@ Future<({int pushed, int quarantined})> pushWithQuarantine(
         pushed++;
       } catch (rowError) {
         if (!isPermanentSyncError(rowError)) rethrow;
+        if (isRlsRejection(rowError)) rlsRejected = true;
         await db.quarantineOutboxRow(table, id, describeSyncError(rowError),
             queuedBefore: snapshot);
         quarantined++;
       }
     }
-    return (pushed: pushed, quarantined: quarantined);
+    return (pushed: pushed, quarantined: quarantined, rlsRejected: rlsRejected);
   }
+}
+
+/// Recover from an RLS push rejection caused by a **stale cached `org_id`**
+/// (#340): ask `memberships` what the account's org actually is, and if it
+/// differs from the cache, replace the cache and re-home every local row onto
+/// the real org so the caller can retry the push.
+///
+/// Why this exists. [DeltaAuthService.resolveOrgId] only re-queries when the
+/// cache is *empty*, and adoption stamps whatever the cache says onto local rows.
+/// If the cached org is wrong — it names an org this account isn't a member of —
+/// the outcome without this function is a dead end the user cannot escape from
+/// in-app: adoption stamps the wrong org, every push 42501s, #318 quarantines the
+/// rows, and they stay quarantined ("N rows couldn't sync") because the next
+/// pass's adoption sees them already *on* the cached org and so doesn't even
+/// re-enqueue them. Any later edit un-quarantines that row and it is rejected
+/// again, forever.
+///
+/// The 42501 is the only trustworthy signal available: the cache is correct on
+/// every normal path (it's dropped on account change), so re-validating it
+/// against the network on every pass would be a round-trip per pass to catch a
+/// corner case. Re-validating only once the server has said "not yours" costs
+/// nothing in the common case.
+///
+/// Returns the org rows were re-homed onto, or **null** when the cache already
+/// matched `memberships` — then the 42501 had some other cause (a server policy
+/// beyond org scoping), nothing is touched, and the quarantine stands.
+///
+/// Also **null** when the `memberships` lookup itself fails — a 42501 raised for
+/// a reason unrelated to the cache (the membership row was deleted outright, so
+/// [DeltaAuthService.fetchOrgId] throws) must not abort the whole pass. The
+/// remaining work (the pull) is independent of the org cache, so an unresolvable
+/// org degrades to "leave the cache alone, let the quarantine stand".
+Future<String?> rehomeOnStaleOrg(
+  AppDatabase db,
+  Future<String> Function() fetchOrgId,
+) async {
+  final cached = await db.syncSetting(kSyncOrgId);
+  final String actual;
+  try {
+    actual = await fetchOrgId();
+  } catch (_) {
+    return null;
+  }
+  if (actual == cached) return null;
+  await db.setSyncSetting(kSyncOrgId, actual);
+  // Adoption re-stamps + re-enqueues, and re-enqueuing clears the quarantine
+  // (markDirtyForSync), so the rows parked by the wrong-org push rejoin the push
+  // set on the correct org.
+  await db.adoptAllTables(actual);
+  return actual;
 }
 
 /// What one sync pass did — surfaced to the "Sync now" UI and logs. Counts are
@@ -251,14 +317,20 @@ class DeltaSyncService {
     // the push set; cleared on ack. A permanently-rejected row is quarantined
     // inside _push (so one poison row can't skip the rest of the push or the
     // pull); a transient error still propagates and aborts the pass.
-    var pushed = 0;
-    pushed += (await _push(kTableClients, _wireClients)).pushed;
-    pushed += (await _push(kTableProjects, _wireProjects)).pushed;
-    pushed += (await _push(kTableTasks, _wireTasks)).pushed;
-    pushed += (await _push(kTableTimeEntries, _wireTimeEntries)).pushed;
-    pushed += (await _push(kTableTemplates, _wireTemplates)).pushed;
-    pushed += (await _push(kTableProfiles, _wireProfiles)).pushed;
-    pushed += (await _push(kTableActiveTimers, _wireActiveTimers)).pushed;
+    var (pushed: pushed, rlsRejected: rlsRejected) = await _pushAll();
+
+    // An RLS rejection may mean the cached org_id is stale — the account isn't a
+    // member of the org adoption just stamped on. Re-resolve from `memberships`
+    // and, if it really was wrong, re-home onto the correct org and push once
+    // more (#340). Exactly one retry: a second 42501 quarantines and stops, so
+    // this can't spin. Without it those rows are stuck for good — adoption won't
+    // re-enqueue rows already sitting on the (wrong) cached org.
+    if (rlsRejected) {
+      final rehomed = await rehomeOnStaleOrg(_db, _auth.fetchOrgId);
+      if (rehomed != null) {
+        pushed += (await _pushAll()).pushed;
+      }
+    }
 
     // Pull + apply parent-first so the local FK constraints hold on insert.
     var pulled = 0;
@@ -307,7 +379,29 @@ class DeltaSyncService {
   // quarantined (see [pushWithQuarantine], #318) so one poison row can't wedge
   // every future pass.
 
-  Future<({int pushed, int quarantined})> _push(
+  /// Push every content table, aggregating the row count and whether any row was
+  /// RLS-rejected. One list, so the push set can't silently miss a table.
+  Future<({int pushed, bool rlsRejected})> _pushAll() async {
+    var pushed = 0;
+    var rlsRejected = false;
+    for (final (table, buildWire)
+        in <(String, Future<List<Map<String, dynamic>>> Function(List<String>))>[
+      (kTableClients, _wireClients),
+      (kTableProjects, _wireProjects),
+      (kTableTasks, _wireTasks),
+      (kTableTimeEntries, _wireTimeEntries),
+      (kTableTemplates, _wireTemplates),
+      (kTableProfiles, _wireProfiles),
+      (kTableActiveTimers, _wireActiveTimers),
+    ]) {
+      final res = await _push(table, buildWire);
+      pushed += res.pushed;
+      rlsRejected |= res.rlsRejected;
+    }
+    return (pushed: pushed, rlsRejected: rlsRejected);
+  }
+
+  Future<({int pushed, int quarantined, bool rlsRejected})> _push(
     String table,
     Future<List<Map<String, dynamic>>> Function(List<String>) buildWire,
   ) async {
@@ -316,9 +410,9 @@ class DeltaSyncService {
     // queuedAt past the snapshot) is NOT cleared — it pushes next pass.
     final snapshot = DateTime.now();
     final ids = await _db.outboxRowIds(table);
-    if (ids.isEmpty) return (pushed: 0, quarantined: 0);
+    if (ids.isEmpty) return (pushed: 0, quarantined: 0, rlsRejected: false);
     final rows = await buildWire(ids);
-    if (rows.isEmpty) return (pushed: 0, quarantined: 0);
+    if (rows.isEmpty) return (pushed: 0, quarantined: 0, rlsRejected: false);
     return pushWithQuarantine(
         _db, _transport.pushRows, table, ids, rows, snapshot);
   }
