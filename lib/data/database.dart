@@ -378,17 +378,37 @@ class AppDatabase extends _$AppDatabase {
   /// the structural echo guard that replaced 5a's clock watermark.
   ///
   /// It is also where a first-run default sheds its "seed" provenance (#324):
-  /// reaching this choke-point means a real write path touched the row, so it is
-  /// the user's data now rather than disposable scaffolding. See
+  /// reaching this choke-point normally means a real write path touched the row,
+  /// so it is the user's data now rather than disposable scaffolding. See
   /// [_retireSeedMarkerFor].
-  Future<void> markDirtyForSync(String tableName, Iterable<String> ids) async {
-    final list = ids.toList();
+  ///
+  /// [authored] is that "normally". Some writes touch a row without the user
+  /// having authored anything about it — the collateral demote inside
+  /// [setDefaultProfile]/[setDefaultTemplate] when a DIFFERENT row is made
+  /// default, and tombstoning. Those pass `authored: false`, which keeps the
+  /// marker AND leaves the row out of the push set. Both halves matter: retiring
+  /// the marker would push the untouched stock rows into the account, which is
+  /// precisely what #324 exists to prevent, and enqueueing a still-marked row
+  /// would park it in the outbox for a row the server has no copy of. A marked
+  /// row has never been pushed, so there is nothing remote to update.
+  Future<void> markDirtyForSync(
+    String tableName,
+    Iterable<String> ids, {
+    bool authored = true,
+  }) async {
+    var list = ids.toList();
     if (list.isEmpty) return;
-    // Deliberately AHEAD of the outbox gate: an edit made while sync is off
-    // still makes the row real, and must still retire the marker — otherwise
-    // enabling sync later would find an edited row still flagged as disposable
-    // scaffolding and [discardUnclaimedSeedDefaults] would delete real work.
-    await _retireSeedMarkerFor(tableName, list);
+    if (authored) {
+      // Deliberately AHEAD of the outbox gate: an edit made while sync is off
+      // still makes the row real, and must still retire the marker — otherwise
+      // enabling sync later would find an edited row still flagged as disposable
+      // scaffolding and [discardUnclaimedSeedDefaults] would delete real work.
+      await _retireSeedMarkerFor(tableName, list);
+    } else {
+      final marked = await _seedIdFor(tableName);
+      if (marked != null) list = list.where((id) => id != marked).toList();
+      if (list.isEmpty) return;
+    }
     if (!enableSyncOutbox) return;
     final rows = [
       for (final id in list)
@@ -1828,6 +1848,18 @@ class AppDatabase extends _$AppDatabase {
   /// The still-unclaimed seed profile id — the [seedTemplateId] twin.
   Future<String?> seedProfileId() => _getSetting(_seedProfileIdKey);
 
+  /// The seed marker currently recorded for [tableName], or null — for the
+  /// branding tables only; any other table has no seed concept.
+  Future<String?> _seedIdFor(String tableName) async {
+    if (tableName == templates.actualTableName) {
+      return _getSetting(_seedTemplateIdKey);
+    }
+    if (tableName == profiles.actualTableName) {
+      return _getSetting(_seedProfileIdKey);
+    }
+    return null;
+  }
+
   /// Retire the seed marker for any of [ids] that still holds one. Called from
   /// [markDirtyForSync], so every write choke-point covers itself.
   ///
@@ -2012,7 +2044,7 @@ class AppDatabase extends _$AppDatabase {
     await (update(templates)..where((x) => x.id.equals(id))).write(
       TemplatesCompanion(deletedAt: Value(now), updatedAt: Value(now)),
     );
-    await markDirtyForSync(templates.actualTableName, [id]);
+    await markDirtyForSync(templates.actualTableName, [id], authored: false);
   });
   // Enqueues EVERY affected row (the cleared old default + the new one) so both
   // isDefault flips sync (#320).
@@ -2034,7 +2066,9 @@ class AppDatabase extends _$AppDatabase {
     await (update(templates)..where((x) => x.id.equals(id))).write(
       TemplatesCompanion(isDefault: const Value(true), updatedAt: Value(now)),
     );
-    await markDirtyForSync(templates.actualTableName, [...cleared, id]);
+    // The chosen row is authorship; the rows demoted to make room are not (#324).
+    await markDirtyForSync(templates.actualTableName, cleared, authored: false);
+    await markDirtyForSync(templates.actualTableName, [id]);
   });
 
   // Profiles (business identity + payment; each points at a Template)
@@ -2094,7 +2128,7 @@ class AppDatabase extends _$AppDatabase {
     await (update(profiles)..where((x) => x.id.equals(id))).write(
       ProfilesCompanion(deletedAt: Value(now), updatedAt: Value(now)),
     );
-    await markDirtyForSync(profiles.actualTableName, [id]);
+    await markDirtyForSync(profiles.actualTableName, [id], authored: false);
   });
   Future<void> setDefaultProfile(String id) => transaction(() async {
     final now = DateTime.now();
@@ -2111,7 +2145,9 @@ class AppDatabase extends _$AppDatabase {
     await (update(profiles)..where((x) => x.id.equals(id))).write(
       ProfilesCompanion(isDefault: const Value(true), updatedAt: Value(now)),
     );
-    await markDirtyForSync(profiles.actualTableName, [...cleared, id]);
+    // The chosen row is authorship; the rows demoted to make room are not (#324).
+    await markDirtyForSync(profiles.actualTableName, cleared, authored: false);
+    await markDirtyForSync(profiles.actualTableName, [id]);
   });
 
   // ── App settings (key-value; PRD #133) ─────────────────────────────────────
