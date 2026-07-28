@@ -1773,9 +1773,20 @@ class AppDatabase extends _$AppDatabase {
   // profile/invoice still pointing at it.
   Future<InvoiceTemplate> templateById(String id) =>
       (select(templates)..where((t) => t.id.equals(id))).getSingle();
-  Future<InvoiceTemplate?> defaultTemplate() => (select(templates)..where(
-    (t) => t.isDefault.equals(true) & t.deletedAt.isNull(),
-  )).getSingleOrNull();
+  /// The default template. Tolerates more than one row flagged default (#345):
+  /// `is_default` is a singleton invariant stored per-row, so sync can deliver a
+  /// second one and `getSingleOrNull` would throw `Bad state: Too many elements`
+  /// on every read. Deterministic winner — earliest `createdAt`, `id` as
+  /// tiebreak — so every device resolves the SAME row from replicated fields
+  /// alone, with no repair write needed to agree.
+  Future<InvoiceTemplate?> defaultTemplate() => (select(templates)
+        ..where((t) => t.isDefault.equals(true) & t.deletedAt.isNull())
+        ..orderBy([
+          (t) => OrderingTerm.asc(t.createdAt),
+          (t) => OrderingTerm.asc(t.id),
+        ])
+        ..limit(1))
+      .getSingleOrNull();
   // Generates the uuid PK and returns it: insert() yields the int rowid, not the
   // text id, so callers that need the new row's id get it from here.
   Future<String> insertTemplate(TemplatesCompanion t) => transaction(() async {
@@ -1834,9 +1845,18 @@ class AppDatabase extends _$AppDatabase {
   // profile.
   Future<InvoiceProfile> profileById(String id) =>
       (select(profiles)..where((p) => p.id.equals(id))).getSingle();
-  Future<InvoiceProfile?> defaultProfile() => (select(profiles)..where(
-    (p) => p.isDefault.equals(true) & p.deletedAt.isNull(),
-  )).getSingleOrNull();
+  /// The default profile. Same duplicate-tolerance as [defaultTemplate] (#345) —
+  /// this is the read that crashed onboarding outright, since `applyOnboarding`
+  /// calls it before flipping the completion flag, so a second default row
+  /// wedged the welcome screen with no way out.
+  Future<InvoiceProfile?> defaultProfile() => (select(profiles)
+        ..where((p) => p.isDefault.equals(true) & p.deletedAt.isNull())
+        ..orderBy([
+          (p) => OrderingTerm.asc(p.createdAt),
+          (p) => OrderingTerm.asc(p.id),
+        ])
+        ..limit(1))
+      .getSingleOrNull();
   Future<String> insertProfile(ProfilesCompanion p) => transaction(() async {
     final id = idGen.newId();
     await into(profiles).insert(p.copyWith(id: Value(id)));
