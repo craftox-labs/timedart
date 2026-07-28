@@ -355,6 +355,12 @@ class DeltaSyncService {
       applied += a;
     }
 
+    // A pulled row can carry `is_default` set, giving the device two defaults —
+    // the local write path keeps that invariant, the apply path can't (#345).
+    // Repair after the whole pull, not per row, so a batch that moves the flag
+    // from one row to another isn't judged mid-flight.
+    await _db.repairDefaultSingletons();
+
     // Read the standing quarantine total (not just this pass's new ones) so the
     // status stays "N rows couldn't sync" across passes until they're fixed.
     final quarantined = await _db.quarantinedOutboxCount();

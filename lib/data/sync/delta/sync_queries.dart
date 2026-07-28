@@ -527,6 +527,78 @@ extension DeltaSyncQueries on AppDatabase {
         ),
       );
 
+  /// Demote every `is_default` row that isn't the deterministic winner, for both
+  /// profiles and templates (#345). Returns the rows demoted.
+  ///
+  /// `is_default` is a singleton invariant stored as a per-row boolean.
+  /// [AppDatabase.setDefaultProfile] and its template twin uphold it in a
+  /// transaction, but the pull path upserts row-by-row and cannot — so a device
+  /// that seeds its own defaults (every fresh install does, via
+  /// [AppDatabase.ensureInvoiceDefaults]) pushes a second `is_default` row that
+  /// everyone else pulls. Under LWW a local demote is then silently reverted by
+  /// any later remote write to the other row, which is what makes "set mine as
+  /// default" appear not to stick.
+  ///
+  /// The winner is the earliest `createdAt` (`id` as tiebreak), matching
+  /// [AppDatabase.defaultProfile] / [AppDatabase.defaultTemplate]. It favours the
+  /// original profile over one seeded later by a fresh install — the actual
+  /// failure mode — and it is computed from replicated fields, so every device
+  /// picks the same row unprompted.
+  ///
+  /// Deliberately does NOT enqueue the demotions and does NOT bump `updatedAt`.
+  /// This is a device-local repair, not an assertion of truth: enqueueing would
+  /// have two devices pushing contradictory demotions at each other, and a
+  /// bumped `updatedAt` would win the next LWW comparison and propagate the
+  /// repair as if the user had chosen it. An explicit `setDefault*` still writes
+  /// the real intent and replicates normally — and once it has, this is a no-op.
+  Future<int> repairDefaultSingletons() => transaction(() async {
+        var demoted = 0;
+        demoted += await _demoteNonWinners(
+          profiles,
+          profiles.id,
+          profiles.isDefault,
+          profiles.createdAt,
+          profiles.deletedAt,
+          (ids) => (update(profiles)..where((p) => p.id.isIn(ids)))
+              .write(const ProfilesCompanion(isDefault: Value(false))),
+        );
+        demoted += await _demoteNonWinners(
+          templates,
+          templates.id,
+          templates.isDefault,
+          templates.createdAt,
+          templates.deletedAt,
+          (ids) => (update(templates)..where((t) => t.id.isIn(ids)))
+              .write(const TemplatesCompanion(isDefault: Value(false))),
+        );
+        return demoted;
+      });
+
+  /// Shared body for [repairDefaultSingletons]: find the live `is_default` rows,
+  /// keep the first by (`createdAt`, `id`), demote the rest.
+  Future<int> _demoteNonWinners<T extends Table, R>(
+    TableInfo<T, R> table,
+    GeneratedColumn<String> idCol,
+    GeneratedColumn<bool> defaultCol,
+    GeneratedColumn<DateTime> createdCol,
+    GeneratedColumn<DateTime> deletedCol,
+    Future<int> Function(List<String> ids) demote,
+  ) async {
+    final ids = await (selectOnly(table)
+          ..addColumns([idCol])
+          ..where(defaultCol.equals(true) & deletedCol.isNull())
+          ..orderBy([
+            OrderingTerm.asc(createdCol),
+            OrderingTerm.asc(idCol),
+          ]))
+        .map((r) => r.read(idCol)!)
+        .get();
+    if (ids.length < 2) return 0;
+    final losers = ids.sublist(1);
+    await demote(losers);
+    return losers.length;
+  }
+
   /// Drop the identity-scoped sync state: the cached `org_id` and every table's
   /// pull cursor. Called on any account change (email sign-in, sign-out) — the
   /// next pass then re-resolves the org from `memberships` and re-pulls from
