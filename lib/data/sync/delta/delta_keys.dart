@@ -45,3 +45,10 @@ const String kTableProfiles = 'profiles';
 /// *watermark* with the [SyncOutbox] dirty-tracker, so there is no lastPushed
 /// key any more — the outbox IS the push set.)
 String syncCursorKey(String table) => 'sync.cursor.$table';
+
+/// How many rows one pull request asks for (#350). Deliberately below every
+/// plausible server-side cap (Supabase's "Max rows" defaults to 1000) so the
+/// page size is a property of this code rather than of a dashboard setting a
+/// reader can't see — and so a short page reliably means "end of the delta"
+/// instead of "the server trimmed us". The pull pages until it sees one.
+const int kPullPageSize = 500;

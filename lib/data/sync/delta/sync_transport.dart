@@ -21,16 +21,26 @@ class SyncTransport {
     await _client.from(table).upsert(rows);
   }
 
-  /// Pull rows from [table] with `server_seq` strictly greater than [cursor],
-  /// ordered by `server_seq` ascending (so applying them in order and advancing
-  /// the cursor to the last seen is exactly resumable). RLS auto-scopes to the
-  /// caller's org.
-  Future<List<Map<String, dynamic>>> pullSince(String table, int cursor) async {
+  /// One page of rows past [cursor], oldest `server_seq` first — so applying them
+  /// in order and advancing the cursor to the last seen is exactly resumable.
+  /// RLS auto-scopes to the caller's org.
+  ///
+  /// [limit] is mandatory and enforced client-side because PostgREST caps the
+  /// response anyway (Supabase Settings → API → Max rows): an unbounded
+  /// `select()` silently returned one server-sized page and the caller could not
+  /// tell a truncated response from a complete one (#350). Asking for a known
+  /// page size makes "did we reach the end?" answerable — a short page means yes.
+  Future<List<Map<String, dynamic>>> pullSince(
+    String table,
+    int cursor, {
+    required int limit,
+  }) async {
     final rows = await _client
         .from(table)
         .select()
         .gt('server_seq', cursor)
-        .order('server_seq', ascending: true);
+        .order('server_seq', ascending: true)
+        .limit(limit);
     return rows;
   }
 }
