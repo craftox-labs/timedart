@@ -26,9 +26,29 @@ import 'package:timedart/data/sync/delta/sync_queries.dart';
 //
 // Signing into a different account replaces the session; identity state is
 // cleared on every account change so the org/cursor cache stays honest, and
-// resolveOrgAndAdopt then claims all local rows for the signed-in account. To
-// carry data onto a shared account across devices, sign into the same account
-// (or Export/Import).
+// resolveOrgAndAdopt then claims the device's ORG-LESS local rows for the
+// signed-in account — rows already stamped to another org stay where they are
+// (#317). To carry data onto a shared account across devices, sign into the same
+// account (or Export/Import).
+
+/// Pick the account's org from a `memberships` read — the whole one-org-per-
+/// account policy in one pure function, so it can be tested without a Supabase
+/// double (see [DeltaAuthService.fetchOrgId] for why it refuses rather than
+/// picks). [rows] is expected to be capped at 2 by the caller's `limit`.
+String orgIdFromMemberships(List<Map<String, dynamic>> rows) {
+  if (rows.isEmpty) {
+    // The handle_new_user trigger creates the membership on sign-up; an empty
+    // result means the session isn't fully established yet.
+    throw const DeltaSyncException('no membership row for the current user');
+  }
+  if (rows.length > 1) {
+    throw const DeltaSyncException(
+      'this account belongs to more than one organisation, which sync does not '
+      'support yet — it cannot tell which one your work belongs to',
+    );
+  }
+  return rows.first['org_id'] as String;
+}
 
 class DeltaAuthService {
   DeltaAuthService(this._db, {SupabaseClient? client})
@@ -153,20 +173,24 @@ class DeltaAuthService {
 
   /// Read this account's org_id straight from `memberships`, bypassing (and not
   /// writing) the cache. RLS restricts the result to the caller's own
-  /// membership, so `limit 1` is the personal org.
+  /// memberships, so under the one-org-per-account model this is the personal
+  /// org.
   ///
   /// Split out from [resolveOrgId] so the stale-org recovery path (#340) can ask
   /// the server what the org *actually* is without going through the cache it is
   /// trying to disprove.
-  Future<String> fetchOrgId() async {
-    final rows = await _client.from('memberships').select('org_id').limit(1);
-    if (rows.isEmpty) {
-      // The handle_new_user trigger creates the membership on sign-up; an empty
-      // result means the session isn't fully established yet.
-      throw const DeltaSyncException('no membership row for the current user');
-    }
-    return rows.first['org_id'] as String;
-  }
+  ///
+  /// Reads TWO rows to police that model rather than assuming it (#317). The PK
+  /// is `(user_id, org_id)`, so a second membership is legal even though nothing
+  /// in the app creates one today. With the old `limit(1)` and no ORDER BY, a
+  /// user in two orgs would get whichever row Postgres happened to return — and
+  /// that arbitrary pick is what every local row then gets stamped with, so it
+  /// could differ between passes and silently move work between orgs. There is
+  /// no "current org" concept to choose correctly with yet, so refuse instead of
+  /// guessing: a hard, legible failure beats nondeterministic misattribution.
+  /// Lifting this means adding an explicit active-org choice, not an ORDER BY.
+  Future<String> fetchOrgId() async =>
+      orgIdFromMemberships(await _client.from('memberships').select('org_id').limit(2));
 
   /// Resolve this account's org_id, caching it in `app_settings`. Returns the
   /// cached value without a network round-trip on subsequent calls.
@@ -194,6 +218,10 @@ class DeltaAuthService {
   Future<String> resolveOrgAndAdopt() async {
     final orgId = await resolveOrgId();
     await _db.adoptAllTables(orgId);
+    // Rows belonging to another org are no longer adopted (#317), so any of them
+    // still queued from a previous account's session would push, RLS-reject and
+    // quarantine under this one. Dequeue them; they stay local and untouched.
+    await _db.pruneOutboxForOtherOrgs(orgId);
     return orgId;
   }
 }
