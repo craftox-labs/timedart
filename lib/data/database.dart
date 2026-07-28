@@ -1752,7 +1752,15 @@ class AppDatabase extends _$AppDatabase {
   /// every fresh install mints for itself, not content the user authored. That
   /// provenance is what keeps a device joining an existing account from pushing
   /// a second `is_default` template/profile at it — see [_seedTemplateIdKey].
-  Future<void> ensureInvoiceDefaults() async {
+  ///
+  /// Transactional so the "does a template already exist?" check and the inserts
+  /// can't interleave. Three call sites run at startup ([AdaptiveShell] does not
+  /// even await its one), so two concurrent calls could both pass the guard and
+  /// seed TWICE — giving the device two `is_default` rows locally, and leaving the
+  /// markers pointing at only the second pair, so the first pair would read as
+  /// authored data and be pushed. Drift serialises transactions on the one
+  /// connection, which makes the check-and-insert atomic.
+  Future<void> ensureInvoiceDefaults() => transaction(() async {
     final existing = await (select(templates)..limit(1)).getSingleOrNull();
     if (existing != null) return;
     final templateId = idGen.newId();
@@ -1782,7 +1790,7 @@ class AppDatabase extends _$AppDatabase {
     );
     await _setSetting(_seedTemplateIdKey, templateId);
     await _setSetting(_seedProfileIdKey, profileId);
-  }
+  });
 
   // ── Seed provenance for the first-run defaults (#324) ─────────────────────
   // `is_default` is a singleton invariant, but every fresh install seeds its own

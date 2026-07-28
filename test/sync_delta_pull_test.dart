@@ -116,8 +116,12 @@ void main() {
       expect(await cursorFor(kTableClients), rows.length);
     });
 
-    test('asks for pages until a short one says the delta is exhausted',
+    test('asks for pages until an EMPTY one says the delta is exhausted',
         () async {
+      // Termination is an empty page, not a short one: a short page only means
+      // "the end" while kPullPageSize stays under the server's own cap, and that
+      // cap is a dashboard setting this code can't see. Trusting it would
+      // reintroduce silent truncation for anyone who lowered it.
       final rows = [
         for (var i = 1; i <= kPullPageSize + 1; i++) clientRow('c$i', i),
       ];
@@ -127,11 +131,37 @@ void main() {
 
       final clientCalls =
           server.calls.where((c) => c.table == kTableClients).toList();
-      expect(clientCalls, hasLength(2));
+      expect(clientCalls, hasLength(3));
       expect(clientCalls.first.cursor, 0);
-      expect(clientCalls.last.cursor, kPullPageSize,
+      expect(clientCalls[1].cursor, kPullPageSize,
           reason: 'the second page resumes from the first page\'s last seq');
+      expect(clientCalls.last.cursor, kPullPageSize + 1,
+          reason: 'and a third confirms there is nothing left');
       expect(clientCalls.every((c) => c.limit == kPullPageSize), isTrue);
+    });
+
+    test('keeps paging even when every page is shorter than requested',
+        () async {
+      // A server capping below kPullPageSize returns short pages throughout;
+      // the old short-page break would have stopped after the first one and
+      // under-delivered without any signal.
+      var served = 0;
+      Future<List<Map<String, dynamic>>> cappedFetch(
+          String table, int cursor, int limit) async {
+        if (table != kTableClients) return [];
+        final rows = [
+          for (var i = 1; i <= 7; i++) clientRow('c$i', i),
+        ].where((r) => (r['server_seq'] as int) > cursor).toList()
+          ..sort((a, b) =>
+              (a['server_seq'] as int).compareTo(b['server_seq'] as int));
+        served++;
+        return rows.take(2).toList(); // server cap of 2, far below the limit
+      }
+
+      final r = await pullAll(db, cappedFetch);
+
+      expect(r.applied, 7, reason: 'all seven rows land in this one pass');
+      expect(served, greaterThan(3));
     });
 
     test('an exactly-full single page still terminates', () async {
@@ -165,6 +195,98 @@ void main() {
 
       expect(r.awaitingParent, 0);
       expect((await db.select(db.projects).get()).single.clientId, lastClient);
+    });
+  });
+
+  group('a row edited by another device mid-pull', () {
+    test('only its newest version is applied, and it must resolve on its own',
+        () async {
+      // Pages are fetched at different times. If another device repoints p1 at a
+      // new client between page 1 and a later page, the trigger re-stamps p1 with
+      // a higher seq, so BOTH versions arrive. Keying acceptance by bare id would
+      // let the old version's satisfiable client authorise applying the new
+      // version, whose client is absent — an FK violation that fails the pass.
+      var call = 0;
+      Future<List<Map<String, dynamic>>> racingFetch(
+          String table, int cursor, int limit) async {
+        if (table != kTableProjects) return [];
+        call++;
+        if (call == 1) return [projectRow('p1', 'c-known', 10)];
+        if (call == 2) return [projectRow('p1', 'c-brand-new', 20)];
+        return [];
+      }
+
+      final clientId = await db.addClient(name: 'Known', defaultRate: 0);
+      Future<List<Map<String, dynamic>>> fetch(
+              String table, int cursor, int limit) =>
+          table == kTableProjects
+              ? racingFetch(table, cursor, limit).then((rows) => [
+                    for (final r in rows)
+                      r['client_id'] == 'c-known'
+                          ? {...r, 'client_id': clientId}
+                          : r,
+                  ])
+              : Future.value([]);
+
+      final r = await pullAll(db, fetch);
+
+      expect(r.awaitingParent, 1,
+          reason: 'one row — the newest version — held, not two counted');
+      expect(await db.select(db.projects).get(), isEmpty,
+          reason: 'the stale version must not be applied in its place either');
+      expect(await cursorFor(kTableProjects), lessThan(20));
+    });
+
+    test('applies the newest version when it does resolve', () async {
+      final clientId = await db.addClient(name: 'Known', defaultRate: 0);
+      var call = 0;
+      Future<List<Map<String, dynamic>>> fetch(
+          String table, int cursor, int limit) async {
+        if (table != kTableProjects) return [];
+        call++;
+        if (call == 1) {
+          return [
+            {...projectRow('p1', clientId, 10), 'title': 'old'},
+          ];
+        }
+        if (call == 2) {
+          return [
+            {...projectRow('p1', clientId, 20), 'title': 'new'},
+          ];
+        }
+        return [];
+      }
+
+      await pullAll(db, fetch);
+
+      expect((await db.select(db.projects).get()).single.title, 'new');
+      expect(await cursorFor(kTableProjects), 20);
+    });
+  });
+
+  group('failure isolation between tables', () {
+    test('a poison row in a later table keeps earlier tables applied', () async {
+      // One transaction for the whole delta would roll back clients too and
+      // leave every cursor unmoved, so a single undecodable row would kill the
+      // pull for ALL tables, permanently.
+      // The poison row must be RESOLVABLE to reach the decoder at all — parent
+      // resolution runs first, so an unresolvable row is skipped before decode.
+      final clientId = await db.addClient(name: 'Local', defaultRate: 0);
+      final projectId = await db.addProject(clientId: clientId, title: 'P');
+      final server = fakeServer({
+        kTableClients: [clientRow('c1', 1)],
+        // `title` is decoded as a non-null String — this row throws in fromWire.
+        kTableTasks: [
+          {...taskRow('t1', projectId, 5), 'title': null},
+        ],
+      });
+
+      await expectLater(pullAll(db, server.fetch), throwsA(anything));
+
+      expect((await db.select(db.clients).get()).map((c) => c.id), contains('c1'),
+          reason: 'the clients table committed before the bad row was reached');
+      expect(await cursorFor(kTableClients), 1,
+          reason: 'so the next pass resumes instead of restarting');
     });
   });
 
