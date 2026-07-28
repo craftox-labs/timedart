@@ -360,10 +360,9 @@ void main() {
   });
 
   group('adoption / re-home across all four tables', () {
-    test('claims null-org AND different-org rows, bumps updatedAt, enqueues',
-        () async {
+    test('claims ONLY null-org rows, bumps updatedAt, enqueues', () async {
       // Three clients: one with no org (local-only), one on a DIFFERENT org
-      // (used anon sync / another account), one already on the target org.
+      // (another account used this device), one already on the target org.
       // A project chain (raw inserts, so nothing is pre-queued).
       await insertClient(id: 'c1', orgId: null, updatedAt: t0);
       await insertClient(id: 'c2', orgId: 'other-org', updatedAt: t0);
@@ -377,8 +376,9 @@ void main() {
             updatedAt: Value(t0),
           ));
 
-      // c1 (null) + c2 (other-org) are claimed; c3 (already mine) is not.
-      expect(await db.adoptOrphanClients('mine'), 2);
+      // Only c1 (null) is claimed. c2 belongs to another account and must NOT be
+      // swept into this one (#317); c3 is already here.
+      expect(await db.adoptOrphanClients('mine'), 1);
       expect(await db.adoptOrphanProjects('mine'), 1);
       expect(await db.adoptOrphanTasks('mine'), 0);
       expect(await db.adoptOrphanTimeEntries('mine'), 0);
@@ -387,13 +387,15 @@ void main() {
       final c2 = await db.clientByIdIncludingDeleted('c2');
       final c3 = await db.clientByIdIncludingDeleted('c3');
       expect(c1!.orgId, 'mine');
-      expect(c2!.orgId, 'mine', reason: 'different-org row re-homed to account');
+      expect(c2!.orgId, 'other-org',
+          reason: 'another account\'s row is never re-homed (#317)');
       expect(c3!.orgId, 'mine', reason: 'already on the org — untouched');
       expect(c1.updatedAt!.isAfter(t0), isTrue);
-      expect(c2.updatedAt!.isAfter(t0), isTrue);
+      expect(c2.updatedAt, t0, reason: 'left completely untouched');
 
-      // Both claimed rows are queued for the push; the already-scoped one isn't.
-      expect(await db.outboxRowIds(kTableClients), unorderedEquals(['c1', 'c2']));
+      // The claimed row is queued for the push; the other-org row is NOT — it
+      // would only RLS-reject and quarantine under this account.
+      expect(await db.outboxRowIds(kTableClients), ['c1']);
       expect(await db.outboxRowIds(kTableProjects), ['p1']);
     });
 

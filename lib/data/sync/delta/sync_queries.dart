@@ -29,6 +29,9 @@ import 'package:timedart/data/sync/delta/time_entry_wire.dart';
 //                       CRUD always bumps updatedAt + enqueues.
 //   • adoptOrphanX — stamp org_id on offline-created rows at first sign-in,
 //                       bumping updatedAt and enqueuing them so they push.
+//   • rehomeAllTables — the narrow counterpart used only by the stale-org
+//                       recovery (#340): move rows off one specific known-wrong
+//                       org, never "any org that isn't mine" (#317).
 
 extension DeltaSyncQueries on AppDatabase {
   // ── Outbox (dirty-tracker) ─────────────────────────────────────────────────
@@ -255,21 +258,29 @@ extension DeltaSyncQueries on AppDatabase {
         ),
       );
 
-  // ── Adoption / re-home (sign-in) ─────────────────────────────────────────────
-  // Claim local rows for [orgId]: stamp it onto every row that isn't already on
-  // it — both rows with NO org (used the app locally before subscribing) AND
-  // rows stamped to a DIFFERENT org (switched accounts, or used anon sync then
-  // signed into a real account). Bumps `updatedAt` and enqueues each so the data
-  // joins the signed-in account on the next push. This is the endgame contract:
-  // whatever account you sign into, your local data becomes that account's data
-  // and syncs — a local-only user who subscribes keeps their work, with zero
-  // migration. Without the "different org" arm, cross-org rows push under an org
-  // the account isn't a member of and RLS rejects the whole pass (42501).
+  // ── Adoption (sign-in) ───────────────────────────────────────────────────────
+  // Claim local rows for [orgId]: stamp it onto rows that have NO org — created
+  // before the user ever signed in (used the app locally before subscribing).
+  // Bumps `updatedAt` and enqueues each so the data joins the signed-in account
+  // on the next push. This is the endgame contract: your local-only work becomes
+  // your account's data and syncs, with zero migration.
+  //
+  // Deliberately does NOT touch rows already stamped to a DIFFERENT real org
+  // (#317). Adoption used to claim those too, so that whatever account you
+  // signed into swallowed everything on the device. That was right while an
+  // anon→real-account upgrade could leave cross-org rows behind, but anonymous
+  // sessions are gone ([DeltaAuthService.signOut] never falls back to one), so
+  // the only way a different-org row exists now is that it belongs to someone
+  // else's account (or to another org of yours). Re-homing it would push one
+  // account's data into another. Those rows stay put, local and unpushed.
+  //
+  // The one legitimate need to move rows OFF a wrong org — the stale cached
+  // org_id of #340 — is served by [rehomeAllTables], which targets that one
+  // known-wrong org by id instead of "anything that isn't mine".
+  //
   // Non-destructive — only `org_id`/`updatedAt` change. Reads the ids FIRST (so
   // they can be enqueued), then updates, then marks them dirty. Returns the
-  // number of rows claimed. (Safe under the personal-org-of-one model: a device
-  // holds one user's data. Revisit the "different org" arm if teams ever put
-  // multiple orgs' rows in one local store.)
+  // number of rows claimed.
 
   Future<int> adoptOrphanClients(String orgId) => _adoptOrphans(
       clients, clients.id, clients.orgId, orgId,
@@ -299,11 +310,10 @@ extension DeltaSyncQueries on AppDatabase {
       profiles, profiles.id, profiles.orgId, orgId,
       (o, now) => ProfilesCompanion(orgId: Value(o), updatedAt: Value(now)));
 
-  /// Adopt every content table onto [orgId] in one call. Named once so the
-  /// sign-in path ([DeltaAuthService.resolveOrgAndAdopt]) and the stale-org
-  /// recovery path ([rehomeOnStaleOrg], #340) can never drift apart — a table
-  /// missing from one of two hand-written lists would be a silent sync hole.
-  /// Returns the total rows claimed.
+  /// Adopt every content table onto [orgId] in one call — the sign-in path
+  /// ([DeltaAuthService.resolveOrgAndAdopt]). The 7-table list lives here once so
+  /// no caller can hand-write a shorter one: a table missing from the list would
+  /// be a silent sync hole. Returns the total rows claimed.
   Future<int> adoptAllTables(String orgId) async {
     var claimed = 0;
     claimed += await adoptOrphanClients(orgId);
@@ -316,6 +326,161 @@ extension DeltaSyncQueries on AppDatabase {
     return claimed;
   }
 
+  /// Move every content row sitting on [staleOrg] onto [actualOrg] — the #340
+  /// stale-cached-org recovery, and the ONLY path allowed to take a row off an
+  /// org it is already stamped with.
+  ///
+  /// Scoped to the one org the caller has just disproved (the cache value the
+  /// server rejected), never "every row that isn't [actualOrg]". On a device that
+  /// also holds another account's rows — or another org of the same user's — the
+  /// broad form would sweep those into the signing-in account (#317). Rows on any
+  /// third org are untouched here by construction.
+  ///
+  /// A null/empty [staleOrg] means the cache had never been resolved, so there is
+  /// no wrong stamp to undo — the rows needing a home are the org-less ones, and
+  /// this degrades to plain [adoptAllTables]. Returns the total rows moved.
+  Future<int> rehomeAllTables(String? staleOrg, String actualOrg) async {
+    if (staleOrg == null || staleOrg.isEmpty) return adoptAllTables(actualOrg);
+    if (staleOrg == actualOrg) return 0;
+    var moved = 0;
+    moved += await _rehome(
+        clients,
+        clients.id,
+        clients.orgId,
+        staleOrg,
+        actualOrg,
+        (o, now) => ClientsCompanion(orgId: Value(o), updatedAt: Value(now)));
+    moved += await _rehome(
+        projects,
+        projects.id,
+        projects.orgId,
+        staleOrg,
+        actualOrg,
+        (o, now) => ProjectsCompanion(orgId: Value(o), updatedAt: Value(now)));
+    moved += await _rehome(tasks, tasks.id, tasks.orgId, staleOrg, actualOrg,
+        (o, now) => TasksCompanion(orgId: Value(o), updatedAt: Value(now)));
+    moved += await _rehome(
+        timeEntries,
+        timeEntries.id,
+        timeEntries.orgId,
+        staleOrg,
+        actualOrg,
+        (o, now) =>
+            TimeEntriesCompanion(orgId: Value(o), updatedAt: Value(now)));
+    moved += await _rehome(
+        activeTimers,
+        activeTimers.id,
+        activeTimers.orgId,
+        staleOrg,
+        actualOrg,
+        (o, now) =>
+            ActiveTimersCompanion(orgId: Value(o), updatedAt: Value(now)));
+    moved += await _rehome(
+        templates,
+        templates.id,
+        templates.orgId,
+        staleOrg,
+        actualOrg,
+        (o, now) => TemplatesCompanion(orgId: Value(o), updatedAt: Value(now)));
+    moved += await _rehome(
+        profiles,
+        profiles.id,
+        profiles.orgId,
+        staleOrg,
+        actualOrg,
+        (o, now) => ProfilesCompanion(orgId: Value(o), updatedAt: Value(now)));
+    return moved;
+  }
+
+  /// Drop outbox entries for rows stamped to a real org other than [activeOrg].
+  ///
+  /// Adoption no longer claims those rows (#317), but they can still be sitting
+  /// in the outbox from the previous account's session — sign-out clears the
+  /// identity cache, not the dirty-tracker ([clearSyncIdentityState]). Left
+  /// queued, the next account pushes them, RLS rejects each one (42501), and #318
+  /// parks them: the new user sees "N rows couldn't sync" for data that is not
+  /// theirs and that they have no way to fix.
+  ///
+  /// Org-conditional on purpose, not a blanket wipe: signing back into the SAME
+  /// account must keep that account's pending pushes. Only rows whose org is
+  /// non-null AND different from [activeOrg] are dequeued. The rows themselves
+  /// are untouched — they stay local, just not queued. Returns the entries
+  /// dropped.
+  ///
+  /// KNOWN GAP (#344): dequeuing is one-way. If account A had unpushed edits, B
+  /// signs in (dropping them from the queue) and A signs back in, adoption won't
+  /// re-enqueue them — adoption only claims org-less rows — so A's edits stay
+  /// local and silently never sync. Accepted: only reachable on a shared device,
+  /// and the alternative before #317 was converging via a cross-account leak.
+  /// The fix when shared devices matter is a push-time org filter instead of a
+  /// prune, so entries survive the round-trip; see #344.
+  Future<int> pruneOutboxForOtherOrgs(String activeOrg) async {
+    var dropped = 0;
+    dropped += await _pruneTable(
+        kTableClients, clients, clients.id, clients.orgId, activeOrg);
+    dropped += await _pruneTable(
+        kTableProjects, projects, projects.id, projects.orgId, activeOrg);
+    dropped +=
+        await _pruneTable(kTableTasks, tasks, tasks.id, tasks.orgId, activeOrg);
+    dropped += await _pruneTable(kTableTimeEntries, timeEntries,
+        timeEntries.id, timeEntries.orgId, activeOrg);
+    dropped += await _pruneTable(kTableActiveTimers, activeTimers,
+        activeTimers.id, activeTimers.orgId, activeOrg);
+    dropped += await _pruneTable(
+        kTableTemplates, templates, templates.id, templates.orgId, activeOrg);
+    dropped += await _pruneTable(
+        kTableProfiles, profiles, profiles.id, profiles.orgId, activeOrg);
+    return dropped;
+  }
+
+  /// Dequeue one table's off-org rows.
+  ///
+  /// The off-org ids go in as a SUBQUERY, not as a materialised `IN (?, ?, …)`
+  /// list. Binding one variable per row caps out at SQLite's
+  /// `SQLITE_MAX_VARIABLE_NUMBER` (32766) and throws "too many SQL variables" —
+  /// measured: fine at 5k rows, throws at 40k. This runs every sync pass, so the
+  /// input is whatever the device holds, not something the caller sizes. Two
+  /// bound variables now, regardless of row count.
+  Future<int> _pruneTable<T extends Table, R>(
+    String name,
+    TableInfo<T, R> table,
+    GeneratedColumn<String> idCol,
+    GeneratedColumn<String> orgCol,
+    String activeOrg,
+  ) {
+    final offOrg = selectOnly(table)
+      ..addColumns([idCol])
+      ..where(orgCol.isNotNull() & orgCol.equals(activeOrg).not());
+    return (delete(syncOutbox)
+          ..where(
+              (o) => o.targetTable.equals(name) & o.rowId.isInQuery(offOrg)))
+        .go();
+  }
+
+  /// Shared re-home body — same shape as [_adoptOrphans] but matching one exact
+  /// org rather than "no org".
+  Future<int> _rehome<T extends Table, R>(
+    TableInfo<T, R> table,
+    GeneratedColumn<String> idCol,
+    GeneratedColumn<String> orgCol,
+    String staleOrg,
+    String actualOrg,
+    Insertable<R> Function(String orgId, DateTime now) companionFor,
+  ) =>
+      transaction(() async {
+        final onStale = orgCol.equals(staleOrg);
+        final ids = await (selectOnly(table)
+              ..addColumns([idCol])
+              ..where(onStale))
+            .map((r) => r.read(idCol)!)
+            .get();
+        if (ids.isEmpty) return 0;
+        await (update(table)..where((_) => onStale))
+            .write(companionFor(actualOrg, DateTime.now()));
+        await markDirtyForSync(table.actualTableName, ids);
+        return ids.length;
+      });
+
   /// Shared adoption body. [companionFor] builds the table's companion from the
   /// (orgId, now) pair — the one per-table bit the generic can't express.
   Future<int> _adoptOrphans<T extends Table, R>(
@@ -326,15 +491,17 @@ extension DeltaSyncQueries on AppDatabase {
     Insertable<R> Function(String orgId, DateTime now) companionFor,
   ) =>
       transaction(() async {
-        // Rows not already on this org: no org at all, or a different org.
-        final notOnOrg = orgCol.isNull() | orgCol.equals(orgId).not();
+        // Org-less rows only. A row already stamped to a different real org
+        // belongs to another account (or another org of this user's) and is left
+        // alone — see the section comment and [rehomeAllTables] (#317).
+        final orgLess = orgCol.isNull();
         final ids = await (selectOnly(table)
               ..addColumns([idCol])
-              ..where(notOnOrg))
+              ..where(orgLess))
             .map((r) => r.read(idCol)!)
             .get();
         if (ids.isEmpty) return 0;
-        await (update(table)..where((_) => notOnOrg))
+        await (update(table)..where((_) => orgLess))
             .write(companionFor(orgId, DateTime.now()));
         await markDirtyForSync(table.actualTableName, ids);
         return ids.length;

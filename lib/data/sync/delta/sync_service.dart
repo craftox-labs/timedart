@@ -145,8 +145,9 @@ Future<({int pushed, int quarantined, bool rlsRejected})> pushWithQuarantine(
 
 /// Recover from an RLS push rejection caused by a **stale cached `org_id`**
 /// (#340): ask `memberships` what the account's org actually is, and if it
-/// differs from the cache, replace the cache and re-home every local row onto
-/// the real org so the caller can retry the push.
+/// differs from the cache, replace the cache and re-home the rows stamped with
+/// that stale org onto the real one so the caller can retry the push. Rows on
+/// any *other* org are left alone — they aren't this account's to move (#317).
 ///
 /// Why this exists. [DeltaAuthService.resolveOrgId] only re-queries when the
 /// cache is *empty*, and adoption stamps whatever the cache says onto local rows.
@@ -186,10 +187,12 @@ Future<String?> rehomeOnStaleOrg(
   }
   if (actual == cached) return null;
   await db.setSyncSetting(kSyncOrgId, actual);
-  // Adoption re-stamps + re-enqueues, and re-enqueuing clears the quarantine
+  // Re-stamps + re-enqueues, and re-enqueuing clears the quarantine
   // (markDirtyForSync), so the rows parked by the wrong-org push rejoin the push
-  // set on the correct org.
-  await db.adoptAllTables(actual);
+  // set on the correct org. Scoped to rows on the disproved `cached` org, NOT to
+  // every row that isn't `actual` — another account's rows on this device must
+  // not be swept in (#317).
+  await db.rehomeAllTables(cached, actual);
   return actual;
 }
 
