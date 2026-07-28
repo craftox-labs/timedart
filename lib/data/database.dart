@@ -376,10 +376,22 @@ class AppDatabase extends _$AppDatabase {
   /// A no-op unless [enableSyncOutbox] is set. The `fromRemote` apply path
   /// (`applyRemote*` in sync_queries) deliberately does NOT call this — that is
   /// the structural echo guard that replaced 5a's clock watermark.
+  ///
+  /// It is also where a first-run default sheds its "seed" provenance (#324):
+  /// reaching this choke-point means a real write path touched the row, so it is
+  /// the user's data now rather than disposable scaffolding. See
+  /// [_retireSeedMarkerFor].
   Future<void> markDirtyForSync(String tableName, Iterable<String> ids) async {
+    final list = ids.toList();
+    if (list.isEmpty) return;
+    // Deliberately AHEAD of the outbox gate: an edit made while sync is off
+    // still makes the row real, and must still retire the marker — otherwise
+    // enabling sync later would find an edited row still flagged as disposable
+    // scaffolding and [discardUnclaimedSeedDefaults] would delete real work.
+    await _retireSeedMarkerFor(tableName, list);
     if (!enableSyncOutbox) return;
     final rows = [
-      for (final id in ids)
+      for (final id in list)
         SyncOutboxCompanion(
           targetTable: Value(tableName),
           rowId: Value(id),
@@ -1735,10 +1747,16 @@ class AppDatabase extends _$AppDatabase {
   /// it on first run. Idempotent — a no-op once any Template exists — so it's
   /// safe to call at every startup (mirrors [ensureDefaultProject]). Colours are
   /// the brand tokens as ARGB ints; the user edits them in the template editor.
+  ///
+  /// The two rows are recorded as *seeds* (#324): identical scaffolding that
+  /// every fresh install mints for itself, not content the user authored. That
+  /// provenance is what keeps a device joining an existing account from pushing
+  /// a second `is_default` template/profile at it — see [_seedTemplateIdKey].
   Future<void> ensureInvoiceDefaults() async {
     final existing = await (select(templates)..limit(1)).getSingleOrNull();
     if (existing != null) return;
     final templateId = idGen.newId();
+    final profileId = idGen.newId();
     await into(templates).insert(
       TemplatesCompanion.insert(
         id: Value(templateId),
@@ -1754,6 +1772,7 @@ class AppDatabase extends _$AppDatabase {
     );
     await into(profiles).insert(
       ProfilesCompanion.insert(
+        id: Value(profileId),
         name: 'Default',
         businessName: const Value('Your Business'),
         currency: const Value('USD'),
@@ -1761,6 +1780,180 @@ class AppDatabase extends _$AppDatabase {
         isDefault: const Value(true),
       ),
     );
+    await _setSetting(_seedTemplateIdKey, templateId);
+    await _setSetting(_seedProfileIdKey, profileId);
+  }
+
+  // ── Seed provenance for the first-run defaults (#324) ─────────────────────
+  // `is_default` is a singleton invariant, but every fresh install seeds its own
+  // default template + profile at startup — long before it knows whether it is
+  // starting a new account or joining one that already has branding. Adopting
+  // and pushing those rows is what gave an account two defaults (#345), and the
+  // #346 repair only hides the duplicate locally: the server keeps accumulating.
+  //
+  // So the seeded ids are remembered here, in device-local [AppSettings], and a
+  // row that still carries its marker is treated as disposable scaffolding:
+  //   • adoption skips it, so it is never stamped with an org and never pushed
+  //     (see `adoptOrphanTemplates`/`adoptOrphanProfiles` in sync_queries);
+  //   • [discardUnclaimedSeedDefaults] tombstones it once the account's own
+  //     default branding arrives on the pull — a plain local soft-delete, and it
+  //     stays local because a marked row is never enqueued, so no other device is
+  //     ever told to delete its own seed;
+  //   • any real write retires the marker ([markDirtyForSync]), after which the
+  //     row is ordinary user data: adopted, pushed, never discarded.
+  //
+  // Net effect: an untouched seed stays local (it is identical on every device,
+  // so there is nothing to replicate), and an edited one syncs as itself. The
+  // duplicate is never born rather than repaired after the fact.
+  //
+  // LIMITATION: installs seeded before this shipped have no markers, so their
+  // defaults stay ordinary user data and behave exactly as before. There is no
+  // way after the fact to tell an untouched seed from one the user chose to keep
+  // as-is, and guessing would risk deleting real branding.
+  static const _seedTemplateIdKey = 'invoice_seed_template_id';
+  static const _seedProfileIdKey = 'invoice_seed_profile_id';
+
+  /// The still-unclaimed seed template id, or null once it has been retired
+  /// (edited, or discarded). Read by adoption to leave the row org-less.
+  Future<String?> seedTemplateId() => _getSetting(_seedTemplateIdKey);
+
+  /// The still-unclaimed seed profile id — the [seedTemplateId] twin.
+  Future<String?> seedProfileId() => _getSetting(_seedProfileIdKey);
+
+  /// Retire the seed marker for any of [ids] that still holds one. Called from
+  /// [markDirtyForSync], so every write choke-point covers itself.
+  ///
+  /// Promoting the seed PROFILE also promotes the template it points at, because
+  /// `templateId` is a real foreign key: the profile is about to be pushed, and a
+  /// device pulling it would insert a profile whose template was never pushed —
+  /// an FK violation that fails the whole pull, or the dangling reference #347
+  /// fixed. The pairing is deliberately one-way: promoting the template alone
+  /// must NOT drag the stock "Default / Your Business" profile along, since a
+  /// template arriving without it references nothing.
+  ///
+  /// Residue: a template promoted this way carries `isDefault`, so an account
+  /// that already has a default gains a second flagged row. That is the ordinary
+  /// singleton violation [DeltaSyncQueries.repairDefaultSingletons] resolves
+  /// deterministically (#345) — and unlike the seed case it follows a real user
+  /// edit, so there is genuine intent behind the row.
+  Future<void> _retireSeedMarkerFor(String tableName, List<String> ids) async {
+    final key = tableName == templates.actualTableName
+        ? _seedTemplateIdKey
+        : tableName == profiles.actualTableName
+            ? _seedProfileIdKey
+            : null;
+    if (key == null) return;
+    final marked = await _getSetting(key);
+    if (marked == null || !ids.contains(marked)) return;
+    await _clearSetting(key);
+    if (key != _seedProfileIdKey) return;
+    final seedTemplate = await _getSetting(_seedTemplateIdKey);
+    if (seedTemplate == null) return;
+    final promoted =
+        await (select(profiles)..where((p) => p.id.equals(marked)))
+            .getSingleOrNull();
+    if (promoted?.templateId == seedTemplate) {
+      await _clearSetting(_seedTemplateIdKey);
+      await markDirtyForSync(templates.actualTableName, [seedTemplate]);
+    }
+  }
+
+  /// Retire the never-touched first-run defaults once this account has supplied
+  /// its own default branding (#324). Returns the rows tombstoned (0–2).
+  ///
+  /// Called from the sync pass after the pull has applied, so "the account's own
+  /// branding" means a live row that is not the seed AND is itself flagged
+  /// `isDefault`. Requiring the flag — not merely another row — guarantees a
+  /// default survives, so no caller is left resolving null.
+  ///
+  /// A **soft** delete, like every other deletion here, even though the row never
+  /// left the device: [profileById]/[templateById] are unfiltered by design so a
+  /// selected-or-referenced row always resolves, and hard-deleting would give
+  /// those reads their first way to throw — the invoice view holds a one-shot
+  /// profile snapshot and would rebuild against a missing row (the #347 shape).
+  /// Tombstoning hides it from every picker, which is the whole point, and stays
+  /// device-local because a marked row is never enqueued: no other device is told
+  /// to delete its own seed. It also drops out of
+  /// [DeltaSyncQueries.repairDefaultSingletons], which ignores tombstones.
+  ///
+  /// The seed template is held back while a LIVE profile still points at it — the
+  /// user built on the stock style, so hiding it would empty that profile's
+  /// template picker. A tombstoned reference doesn't block: it is invisible too,
+  /// and the unfiltered reads still resolve both halves for any past invoice.
+  Future<int> discardUnclaimedSeedDefaults() => transaction(() async {
+    var removed = 0;
+
+    final seedProfile = await _getSetting(_seedProfileIdKey);
+    if (seedProfile != null) {
+      final row = await (select(profiles)
+            ..where((p) => p.id.equals(seedProfile)))
+          .getSingleOrNull();
+      if (row == null) {
+        // Already gone (a restore replaced the tables) — just drop the marker.
+        await _clearSetting(_seedProfileIdKey);
+      } else if (row.deletedAt != null) {
+        await _clearSetting(_seedProfileIdKey); // already retired by hand
+      } else if (await _hasOtherLiveDefault(
+        profiles,
+        profiles.id,
+        profiles.isDefault,
+        profiles.deletedAt,
+        seedProfile,
+      )) {
+        await (update(profiles)..where((p) => p.id.equals(seedProfile)))
+            .write(ProfilesCompanion(deletedAt: Value(DateTime.now())));
+        await _clearSetting(_seedProfileIdKey);
+        removed++;
+      }
+    }
+
+    final seedTemplate = await _getSetting(_seedTemplateIdKey);
+    if (seedTemplate != null) {
+      final row = await (select(templates)
+            ..where((t) => t.id.equals(seedTemplate)))
+          .getSingleOrNull();
+      if (row == null || row.deletedAt != null) {
+        await _clearSetting(_seedTemplateIdKey);
+      } else {
+        final inUse = await (select(profiles)
+              ..where((p) =>
+                  p.templateId.equals(seedTemplate) & p.deletedAt.isNull())
+              ..limit(1))
+            .getSingleOrNull();
+        if (inUse == null &&
+            await _hasOtherLiveDefault(
+              templates,
+              templates.id,
+              templates.isDefault,
+              templates.deletedAt,
+              seedTemplate,
+            )) {
+          await (update(templates)..where((t) => t.id.equals(seedTemplate)))
+              .write(TemplatesCompanion(deletedAt: Value(DateTime.now())));
+          await _clearSetting(_seedTemplateIdKey);
+          removed++;
+        }
+      }
+    }
+    return removed;
+  });
+
+  /// Whether a live row other than [exceptId] is flagged as the default.
+  Future<bool> _hasOtherLiveDefault<T extends Table, R>(
+    TableInfo<T, R> table,
+    GeneratedColumn<String> idCol,
+    GeneratedColumn<bool> defaultCol,
+    GeneratedColumn<DateTime> deletedCol,
+    String exceptId,
+  ) async {
+    final rows = await (selectOnly(table)
+          ..addColumns([idCol])
+          ..where(defaultCol.equals(true) &
+              deletedCol.isNull() &
+              idCol.equals(exceptId).not())
+          ..limit(1))
+        .get();
+    return rows.isNotEmpty;
   }
 
   // Templates (the visual style: colours, font)
@@ -1798,6 +1991,7 @@ class AppDatabase extends _$AppDatabase {
 
   Future<void> updateTemplateById(String id, TemplatesCompanion t) =>
       transaction(() async {
+        if (_writesNothing(t)) return;
         await (update(templates)..where((x) => x.id.equals(id))).write(
           t.copyWith(updatedAt: Value(DateTime.now())),
         );
@@ -1866,11 +2060,25 @@ class AppDatabase extends _$AppDatabase {
 
   Future<void> updateProfileById(String id, ProfilesCompanion p) =>
       transaction(() async {
+        if (_writesNothing(p)) return;
         await (update(profiles)..where((x) => x.id.equals(id))).write(
           p.copyWith(updatedAt: Value(DateTime.now())),
         );
         await markDirtyForSync(profiles.actualTableName, [id]);
       });
+
+  /// Whether a companion sets no columns at all — every field absent.
+  ///
+  /// Such an update is a no-op with side effects: it bumps `updatedAt`, races the
+  /// row's clock ahead of the server so a concurrent remote edit loses LWW, and
+  /// enqueues a push for a row nothing changed on. It also *claims authorship* —
+  /// [markDirtyForSync] retires a first-run seed marker (#324), and onboarding
+  /// calls `updateProfileById` even when every step was skipped
+  /// ([onboardingProfileUpdate] returns an all-absent companion), so without this
+  /// guard every fresh install would promote its own scaffolding and the seed
+  /// would be pushed exactly as before.
+  bool _writesNothing(Insertable<dynamic> companion) =>
+      companion.toColumns(false).isEmpty;
   // Soft-delete: hide from [watchProfiles] but keep the row so a past invoice
   // still resolves it via [profileById] (left unfiltered).
   Future<void> deleteProfile(String id) => transaction(() async {
@@ -1919,6 +2127,9 @@ class AppDatabase extends _$AppDatabase {
           updatedAt: Value(DateTime.now()),
         ),
       );
+
+  Future<void> _clearSetting(String key) =>
+      (delete(appSettings)..where((s) => s.key.equals(key))).go();
 
   Future<bool> _getFlag(String key) async => (await _getSetting(key)) == 'true';
   Future<void> _setFlag(String key, bool value) =>

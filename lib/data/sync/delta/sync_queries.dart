@@ -302,13 +302,21 @@ extension DeltaSyncQueries on AppDatabase {
       activeTimers, activeTimers.id, activeTimers.orgId, orgId,
       (o, now) => ActiveTimersCompanion(orgId: Value(o), updatedAt: Value(now)));
 
-  Future<int> adoptOrphanTemplates(String orgId) => _adoptOrphans(
+  /// Branding adoption skips the still-unclaimed first-run seed (#324): every
+  /// fresh install mints an identical default template + profile before it knows
+  /// whether it is starting an account or joining one, so claiming them here is
+  /// what pushed a second `is_default` row at an existing account. An untouched
+  /// seed stays org-less and local; editing it retires the marker and it is
+  /// adopted like anything else. See [AppDatabase.seedTemplateId].
+  Future<int> adoptOrphanTemplates(String orgId) async => _adoptOrphans(
       templates, templates.id, templates.orgId, orgId,
-      (o, now) => TemplatesCompanion(orgId: Value(o), updatedAt: Value(now)));
+      (o, now) => TemplatesCompanion(orgId: Value(o), updatedAt: Value(now)),
+      exceptId: await seedTemplateId());
 
-  Future<int> adoptOrphanProfiles(String orgId) => _adoptOrphans(
+  Future<int> adoptOrphanProfiles(String orgId) async => _adoptOrphans(
       profiles, profiles.id, profiles.orgId, orgId,
-      (o, now) => ProfilesCompanion(orgId: Value(o), updatedAt: Value(now)));
+      (o, now) => ProfilesCompanion(orgId: Value(o), updatedAt: Value(now)),
+      exceptId: await seedProfileId());
 
   /// Adopt every content table onto [orgId] in one call — the sign-in path
   /// ([DeltaAuthService.resolveOrgAndAdopt]). The 7-table list lives here once so
@@ -483,18 +491,23 @@ extension DeltaSyncQueries on AppDatabase {
 
   /// Shared adoption body. [companionFor] builds the table's companion from the
   /// (orgId, now) pair — the one per-table bit the generic can't express.
+  /// [exceptId], when given, is held back from the claim: the branding tables
+  /// pass their unclaimed first-run seed id (#324).
   Future<int> _adoptOrphans<T extends Table, R>(
     TableInfo<T, R> table,
     GeneratedColumn<String> idCol,
     GeneratedColumn<String> orgCol,
     String orgId,
-    Insertable<R> Function(String orgId, DateTime now) companionFor,
-  ) =>
+    Insertable<R> Function(String orgId, DateTime now) companionFor, {
+    String? exceptId,
+  }) =>
       transaction(() async {
         // Org-less rows only. A row already stamped to a different real org
         // belongs to another account (or another org of this user's) and is left
         // alone — see the section comment and [rehomeAllTables] (#317).
-        final orgLess = orgCol.isNull();
+        final orgLess = exceptId == null
+            ? orgCol.isNull()
+            : orgCol.isNull() & idCol.equals(exceptId).not();
         final ids = await (selectOnly(table)
               ..addColumns([idCol])
               ..where(orgLess))
