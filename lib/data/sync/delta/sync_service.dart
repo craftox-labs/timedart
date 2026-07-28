@@ -355,6 +355,13 @@ class DeltaSyncService {
       applied += a;
     }
 
+    // This device's own first-run default template/profile are disposable
+    // scaffolding until touched (#324). If the account has just delivered its
+    // own default branding, drop them — they were never pushed, so this is a
+    // plain local delete. Runs BEFORE the repair below, which then usually has
+    // nothing left to reconcile on a device joining an existing account.
+    await _db.discardUnclaimedSeedDefaults();
+
     // A pulled row can carry `is_default` set, giving the device two defaults —
     // the local write path keeps that invariant, the apply path can't (#345).
     // Repair after the whole pull, not per row, so a batch that moves the flag
