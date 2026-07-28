@@ -132,15 +132,52 @@ void main() {
       expect(await db.seedTemplateId(), isNull);
     });
 
-    test('choosing another default retires the demoted seed too', () async {
-      // setDefaultTemplate clears the seed's isDefault and enqueues it — so it
-      // must not stay marked, or it would sit in the outbox and never be adopted.
+    test('being demoted to make room for another default is NOT authorship',
+        () async {
+      // setDefaultTemplate clears the previous default's flag as collateral. The
+      // user chose the OTHER row; they never touched the stock one, so it stays
+      // disposable — and it must not be enqueued either, since the server has no
+      // copy of a row that was never pushed.
       await db.ensureInvoiceDefaults();
+      final seedTemplate = (await db.seedTemplateId())!;
       await pullRemoteBranding(isDefault: false);
 
       await db.setDefaultTemplate('remote-t');
 
+      expect(await db.seedTemplateId(), seedTemplate);
+      expect(await db.outboxRowIds('templates'), ['remote-t'],
+          reason: 'only the chosen row is pushed');
+    });
+
+    test('explicitly choosing the seed as default IS authorship', () async {
+      await db.ensureInvoiceDefaults();
+      final seedTemplate = (await db.seedTemplateId())!;
+      await pullRemoteBranding();
+
+      await db.setDefaultTemplate(seedTemplate);
+
       expect(await db.seedTemplateId(), isNull);
+      expect(await db.outboxRowIds('templates'), contains(seedTemplate));
+    });
+
+    test('creating your own default profile does not push the stock rows',
+        () async {
+      // The ordinary second-device action: make your real profile, tick default,
+      // never touch the stock rows. Both stock rows used to be retired and
+      // pushed — the exact duplicate #324 exists to prevent.
+      await db.ensureInvoiceDefaults();
+      final seedProfile = (await db.seedProfileId())!;
+      final seedTemplate = (await db.seedTemplateId())!;
+
+      final mine = await db.insertProfile(ProfilesCompanion.insert(
+          name: 'Mine', businessName: const Value('TMOX')));
+      await db.setDefaultProfile(mine);
+      await db.adoptAllTables('org-1');
+
+      expect(await db.outboxRowIds('profiles'), [mine]);
+      expect(await db.outboxRowIds('templates'), isEmpty);
+      expect(await db.seedProfileId(), seedProfile);
+      expect(await db.seedTemplateId(), seedTemplate);
     });
 
     test('promoting the seed profile carries its template along', () async {
@@ -199,13 +236,16 @@ void main() {
           reason: 'the profile it points at travels with it');
     });
 
-    test('deleting the seed retires its marker', () async {
+    test('tombstoning the seed is NOT authorship', () async {
       await db.ensureInvoiceDefaults();
       final seedId = (await db.seedProfileId())!;
 
       await db.deleteProfile(seedId);
 
-      expect(await db.seedProfileId(), isNull);
+      expect(await db.seedProfileId(), seedId,
+          reason: 'still scaffolding — just hidden');
+      expect(await db.outboxRowIds('profiles'), isEmpty,
+          reason: 'no tombstone for a row the server never had');
     });
   });
 
