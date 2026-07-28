@@ -406,6 +406,14 @@ extension DeltaSyncQueries on AppDatabase {
   /// non-null AND different from [activeOrg] are dequeued. The rows themselves
   /// are untouched — they stay local, just not queued. Returns the entries
   /// dropped.
+  ///
+  /// KNOWN GAP (#344): dequeuing is one-way. If account A had unpushed edits, B
+  /// signs in (dropping them from the queue) and A signs back in, adoption won't
+  /// re-enqueue them — adoption only claims org-less rows — so A's edits stay
+  /// local and silently never sync. Accepted: only reachable on a shared device,
+  /// and the alternative before #317 was converging via a cross-account leak.
+  /// The fix when shared devices matter is a push-time org filter instead of a
+  /// prune, so entries survive the round-trip; see #344.
   Future<int> pruneOutboxForOtherOrgs(String activeOrg) async {
     var dropped = 0;
     dropped += await _pruneTable(
