@@ -540,6 +540,31 @@ extension DeltaSyncQueries on AppDatabase {
         ),
       );
 
+  /// Whether [table] holds a row with [id] — tombstones included, since a
+  /// tombstoned parent still satisfies a foreign key.
+  ///
+  /// Used by the pull's parent resolution (#350) to tell "this row's FK parent is
+  /// already here" from "it isn't, and isn't arriving in this delta either".
+  Future<bool> rowExistsForSync(String table, String id) async {
+    final target = <String, TableInfo<Table, dynamic>>{
+      kTableClients: clients,
+      kTableProjects: projects,
+      kTableTasks: tasks,
+      kTableTimeEntries: timeEntries,
+      kTableActiveTimers: activeTimers,
+      kTableTemplates: templates,
+      kTableProfiles: profiles,
+    }[table];
+    if (target == null) throw ArgumentError('not a synced table: $table');
+    final idCol = target.columnsByName['id']! as GeneratedColumn<String>;
+    final rows = await (selectOnly(target)
+          ..addColumns([idCol])
+          ..where(idCol.equals(id))
+          ..limit(1))
+        .get();
+    return rows.isNotEmpty;
+  }
+
   /// Demote every `is_default` row that isn't the deterministic winner, for both
   /// profiles and templates (#345). Returns the rows demoted.
   ///
