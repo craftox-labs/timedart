@@ -608,41 +608,57 @@ Future<({int pulled, int applied, int awaitingParent})> pullAll(
 
   final resolvable = await _resolveParents(db, fetched);
 
-  // One transaction for the whole delta: either the pass's view of the account
-  // lands or none of it does, so a mid-apply failure can't leave a half-built
-  // graph behind. FKs stay ON — parent-first order plus [_resolveParents] make
-  // a violation a genuine bug, and deferring would only hide it until commit.
+  // Apply and commit ONE TABLE AT A TIME, parents first.
+  //
+  // Not one transaction for the whole delta: a throw from anywhere would then
+  // roll back every table and leave every cursor unmoved, so a single
+  // undecodable row (the wire codecs are strict — a legacy row with a null
+  // `created_at` throws in `fromWire`) would permanently kill the pull for ALL
+  // tables. That is the very failure class this issue is about, just relocated.
+  // Per-table commits keep the old isolation: a poison row stops its own table
+  // and the tables after it, while everything already committed stays applied
+  // with its cursor advanced, so the next pass resumes rather than restarting.
+  //
+  // FK safety does not need a global transaction — it needs parents committed
+  // before children, which [_pullOrder] gives. FKs stay ON: parent-first order
+  // plus [_resolveParents] make a violation a genuine bug, not something to
+  // defer to commit time.
   var applied = 0;
-  final logoReconcile = <RemoteProfile>[];
-  final maxApplied = <String, int>{};
-  await db.transaction(() async {
-    for (final table in _pullOrder) {
-      for (final raw in fetched[table]!) {
-        final seq = (raw['server_seq'] as num?)?.toInt();
-        if (!resolvable[table]!.contains(raw['id'])) continue;
-        if (await _applyRow(db, table, raw, logoReconcile)) applied++;
-        if (seq != null && seq > (maxApplied[table] ?? 0)) {
-          maxApplied[table] = seq;
-        }
-      }
-    }
-  });
-
-  // Advance each cursor, but never past a row held back for a missing parent:
-  // it must be re-offered on a later pass, once whatever is holding its parent
-  // (a quarantined push on the other device, say) clears. Everything before it
-  // is applied, so progress isn't blocked — the pass just keeps re-reading a
-  // short tail until the parent lands. Re-applying an already-applied row is a
-  // no-op under LWW, so an over-conservative cursor is only ever wasted work.
   var awaitingParent = 0;
+  final logoReconcile = <RemoteProfile>[];
   for (final table in _pullOrder) {
-    final held = fetched[table]!
-        .where((r) => !resolvable[table]!.contains(r['id']))
-        .map((r) => (r['server_seq'] as num?)?.toInt())
-        .whereType<int>();
+    final rows = fetched[table]!;
+    if (rows.isEmpty) continue;
+    final accepted = resolvable[table]!;
+    int? maxApplied;
+    await db.transaction(() async {
+      for (final raw in rows) {
+        if (!accepted.contains(raw['id'])) continue;
+        if (await _applyRow(db, table, raw, logoReconcile)) applied++;
+        final seq = (raw['server_seq'] as num?)?.toInt();
+        if (seq != null && seq > (maxApplied ?? 0)) maxApplied = seq;
+      }
+    });
+
+    // Advance the cursor, but never past a row held back for a missing parent:
+    // it must be re-offered on a later pass, once whatever is holding its parent
+    // (a quarantined push on another device, say) clears. Everything before it
+    // is applied, so progress isn't blocked. Re-applying an already-applied row
+    // is a no-op under LWW, so an over-conservative cursor is only wasted work.
+    //
+    // KNOWN COST (#350, not fixed here): a PERMANENTLY orphaned row pins the
+    // cursor below itself for good, so this table's whole tail is re-paged and
+    // re-resolved every pass — fine at a few hundred rows, wasteful at tens of
+    // thousands. The fix is to advance the cursor normally and persist the held
+    // ids for a targeted fetch-by-id instead of rewinding; deliberately not
+    // built yet (it needs new persistence plus a transport path).
+    final held = rows.where((r) => !accepted.contains(r['id'])).toList();
     awaitingParent += held.length;
-    final ceiling = held.isEmpty ? null : held.reduce((a, b) => a < b ? a : b);
-    var next = maxApplied[table] ?? cursors[table]!;
+    final heldSeqs =
+        held.map((r) => (r['server_seq'] as num?)?.toInt()).whereType<int>();
+    final ceiling =
+        heldSeqs.isEmpty ? null : heldSeqs.reduce((a, b) => a < b ? a : b);
+    var next = maxApplied ?? cursors[table]!;
     if (ceiling != null && next >= ceiling) next = ceiling - 1;
     if (next > cursors[table]!) {
       await db.setSyncSetting(syncCursorKey(table), '$next');
@@ -650,41 +666,62 @@ Future<({int pulled, int applied, int awaitingParent})> pullAll(
   }
 
   // Logo bytes travel via Storage, so reconciling them is network I/O — kept
-  // outside the transaction, which must not be held open across a download.
+  // outside the transactions, which must not be held open across a download.
   for (final r in logoReconcile) {
     await reconcileLogo(r);
   }
   return (pulled: pulled, applied: applied, awaitingParent: awaitingParent);
 }
 
-/// Read one table's rows past [cursor], a page at a time, until a short page
-/// says we've reached the end.
+/// Read one table's rows past [cursor], a page at a time, until an empty page
+/// says we've reached the end. At most one version of each row is returned — the
+/// newest.
 ///
 /// The previous code issued a single unbounded `select()` and trusted the
 /// response to be complete. PostgREST caps it (Supabase Settings → API → Max
 /// rows, 1000 by default), so a device pulling real history silently received
 /// only the first page while the status reported a clean pass. Paging by cursor
-/// rather than `.range()` keeps each request independent of the last — no
-/// offset to be invalidated by concurrent writes.
+/// rather than `.range()` keeps each request independent of the last — no offset
+/// to be invalidated by concurrent writes.
+///
+/// Termination is an EMPTY page, not a short one. A short page would also mean
+/// "end of delta" only while [kPullPageSize] stays below the server's own cap —
+/// and that cap is a dashboard setting this code can't see, so trusting it would
+/// reintroduce silent truncation for anyone who lowered it. Costs one extra
+/// empty request per non-empty table per pass, which buys independence from the
+/// server's configuration.
+///
+/// De-duplication matters because pages are fetched at DIFFERENT TIMES: if
+/// another device edits row X between page 1 and page 3, the `stamp_server_seq`
+/// trigger re-stamps X with a new (higher) seq, so page 1's snapshot of X AND
+/// its newer version both arrive. Keeping both would let the older version's
+/// (satisfiable) parent reference authorise applying the newer version, whose
+/// parent may not be present — an FK violation. Seq order is ascending within
+/// and across pages, so a later occurrence is always the newer one: last write
+/// wins, insertion order preserved for the parent-first apply.
 Future<List<Map<String, dynamic>>> _fetchAllPages(
   AppDatabase db,
   PullPage fetchPage,
   String table,
   int cursor,
 ) async {
-  final all = <Map<String, dynamic>>[];
+  final byId = <String, Map<String, dynamic>>{};
   var from = cursor;
   while (true) {
     final page = await fetchPage(table, from, kPullPageSize);
     if (page.isEmpty) break;
-    all.addAll(page);
+    for (final row in page) {
+      final id = row['id'] as String?;
+      if (id == null) continue;
+      byId.remove(id); // re-insert so the newest version keeps the latest slot
+      byId[id] = row;
+    }
     final last = (page.last['server_seq'] as num?)?.toInt();
     // No usable seq to advance past would re-request the same page forever.
     if (last == null || last <= from) break;
     from = last;
-    if (page.length < kPullPageSize) break;
   }
-  return all;
+  return byId.values.toList();
 }
 
 /// For each table, which of the fetched ids can be applied — i.e. every local
