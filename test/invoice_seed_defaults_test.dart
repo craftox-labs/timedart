@@ -88,6 +88,37 @@ void main() {
           reason: 'a touched row is the user\'s data, not scaffolding');
     });
 
+    test('clearing a field to null still counts as a write', () async {
+      // The no-op guard keys on "every field absent", not "no visible change" —
+      // an explicit null is a real edit. If it swallowed those, deliberately
+      // clearing a field would leave the row marked as disposable.
+      await db.ensureInvoiceDefaults();
+      final seedId = (await db.seedProfileId())!;
+
+      await db.updateProfileById(
+          seedId, const ProfilesCompanion(email: Value(null)));
+
+      expect(await db.seedProfileId(), isNull);
+    });
+
+    test('concurrent startup calls seed exactly once', () async {
+      // Three call sites run at startup and AdaptiveShell does not await its
+      // one; two interleaved calls could both pass the empty-templates guard,
+      // seeding twice and leaving the markers on only the second pair.
+      await Future.wait([
+        db.ensureInvoiceDefaults(),
+        db.ensureInvoiceDefaults(),
+        db.ensureInvoiceDefaults(),
+      ]);
+
+      expect(await db.select(db.templates).get(), hasLength(1));
+      expect(await db.select(db.profiles).get(), hasLength(1));
+      expect(await db.seedTemplateId(),
+          (await db.select(db.templates).get()).single.id);
+      expect(await db.seedProfileId(),
+          (await db.select(db.profiles).get()).single.id);
+    });
+
     test('the marker retires even while sync is OFF', () async {
       // The dangerous case: an edit made before the user enables sync must still
       // count, or discardUnclaimedSeedDefaults would later delete real work.

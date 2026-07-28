@@ -22,9 +22,12 @@ import 'package:timedart/data/sync/delta/time_entry_wire.dart';
 //
 // A pass is push-then-pull. Push set = the outbox ids per table (cleared on
 // ack). Pull advances a per-table `server_seq` cursor (device-local
-// `app_settings`). Pull+apply runs parent-first (clients → projects → tasks →
-// time_entries) so the local DB's foreign keys hold as children are inserted
-// (the backend itself has no FKs by design). Sync is gated on entitlement
+// `app_settings`), paging each table to exhaustion before applying anything —
+// the server caps a response, and the local FKs are cross-table, so a
+// half-fetched delta could hand a child row an absent parent (#350). Apply then
+// runs parent-first (clients → projects → tasks → time_entries) in one
+// transaction, so the local DB's foreign keys hold as children are inserted (the
+// backend itself has no FKs by design). Sync is gated on entitlement
 // (`orgs.plan != 'free'`): a free org never touches the network.
 
 /// The free (local-only) plan value in `orgs.plan`; anything else is entitled.
@@ -214,6 +217,13 @@ class SyncResult {
   /// sync" and stays non-zero across passes until the offending rows are fixed.
   final int quarantined;
 
+  /// Rows received but held back because a local FK parent is missing — neither
+  /// present already nor arriving in the same delta (#350). Not an error: the
+  /// pull cursor stays behind them so a later pass re-offers them once the parent
+  /// lands. Non-zero across passes means the account really does hold orphans
+  /// (e.g. a parent stuck in another device's quarantine, #318).
+  final int awaitingParent;
+
   /// Non-null when the pass did no work: why (e.g. `not entitled`).
   final String? skippedReason;
 
@@ -232,6 +242,7 @@ class SyncResult {
     this.pulled = 0,
     this.applied = 0,
     this.quarantined = 0,
+    this.awaitingParent = 0,
     this.skippedReason,
     this.notEntitled = false,
     this.needsSignIn = false,
@@ -242,6 +253,7 @@ class SyncResult {
         pulled = 0,
         applied = 0,
         quarantined = 0,
+        awaitingParent = 0,
         skippedReason = reason,
         notEntitled = false,
         needsSignIn = false;
@@ -252,6 +264,7 @@ class SyncResult {
         pulled = 0,
         applied = 0,
         quarantined = 0,
+        awaitingParent = 0,
         skippedReason = 'not signed in',
         notEntitled = false,
         needsSignIn = true;
@@ -263,6 +276,7 @@ class SyncResult {
         pulled = 0,
         applied = 0,
         quarantined = 0,
+        awaitingParent = 0,
         skippedReason = 'not entitled (org plan = free)',
         notEntitled = true,
         needsSignIn = false;
@@ -273,7 +287,8 @@ class SyncResult {
   String toString() => skippedReason != null
       ? 'SyncResult(skipped: $skippedReason)'
       : 'SyncResult(pushed: $pushed, pulled: $pulled, applied: $applied'
-          '${quarantined > 0 ? ', quarantined: $quarantined' : ''})';
+          '${quarantined > 0 ? ', quarantined: $quarantined' : ''}'
+          '${awaitingParent > 0 ? ', awaiting parent: $awaitingParent' : ''})';
 }
 
 class DeltaSyncService {
@@ -335,25 +350,12 @@ class DeltaSyncService {
       }
     }
 
-    // Pull + apply parent-first so the local FK constraints hold on insert.
-    var pulled = 0;
-    var applied = 0;
-    for (final entry in <(String, Future<bool> Function(Map<String, dynamic>))>[
-      (kTableClients, _applyClient),
-      (kTableProjects, _applyProject),
-      (kTableTasks, _applyTask),
-      (kTableTimeEntries, _applyTimeEntry),
-      // templates before profiles: a profile's templateId FK-references one.
-      (kTableTemplates, _applyTemplate),
-      (kTableProfiles, _applyProfile),
-      // Applied LAST: active_timers FK-references projects/tasks locally, so its
-      // parents must be inserted first this pass (the backend has no FKs).
-      (kTableActiveTimers, _applyActiveTimer),
-    ]) {
-      final (pulled: p, applied: a) = await _pull(entry.$1, entry.$2);
-      pulled += p;
-      applied += a;
-    }
+    final pull = await pullAll(
+      _db,
+      (table, cursor, limit) =>
+          _transport.pullSince(table, cursor, limit: limit),
+      reconcileLogo: _reconcileLogo,
+    );
 
     // This device's own first-run default template/profile are disposable
     // scaffolding until touched (#324). If the account has just delivered its
@@ -373,9 +375,10 @@ class DeltaSyncService {
     final quarantined = await _db.quarantinedOutboxCount();
     return SyncResult(
       pushed: pushed,
-      pulled: pulled,
-      applied: applied,
+      pulled: pull.pulled,
+      applied: pull.applied,
       quarantined: quarantined,
+      awaitingParent: pull.awaitingParent,
     );
   }
 
@@ -495,92 +498,6 @@ class DeltaSyncService {
     return rows;
   }
 
-  // ── Pull ────────────────────────────────────────────────────────────────
-  // Rows past the cursor, applied under LWW, cursor advanced to the last
-  // server_seq seen (whether applied or skipped — both are processed).
-
-  Future<({int pulled, int applied})> _pull(
-    String table,
-    Future<bool> Function(Map<String, dynamic>) applyIfNewer,
-  ) async {
-    final cursor = await _readCursor(table);
-    final rows = await _transport.pullSince(table, cursor);
-    if (rows.isEmpty) return (pulled: 0, applied: 0);
-
-    var applied = 0;
-    var maxSeq = cursor;
-    for (final raw in rows) {
-      if (await applyIfNewer(raw)) applied++;
-      final seq = (raw['server_seq'] as num?)?.toInt();
-      if (seq != null && seq > maxSeq) maxSeq = seq;
-    }
-    if (maxSeq > cursor) {
-      await _db.setSyncSetting(syncCursorKey(table), '$maxSeq');
-    }
-    return (pulled: rows.length, applied: applied);
-  }
-
-  // Per-table LWW-apply: decode → find local match (tombstones included) →
-  // apply via the fromRemote path iff the remote clock wins. Returns whether it
-  // applied (for the count).
-
-  Future<bool> _applyClient(Map<String, dynamic> raw) async {
-    final r = RemoteClient.fromWire(raw);
-    final local = await _db.clientByIdIncludingDeleted(r.id);
-    if (decideClientMergeFor(local, r) != MergeAction.apply) return false;
-    await _db.applyRemoteClient(r);
-    return true;
-  }
-
-  Future<bool> _applyProject(Map<String, dynamic> raw) async {
-    final r = RemoteProject.fromWire(raw);
-    final local = await _db.projectByIdIncludingDeleted(r.id);
-    if (decideProjectMergeFor(local, r) != MergeAction.apply) return false;
-    await _db.applyRemoteProject(r);
-    return true;
-  }
-
-  Future<bool> _applyTask(Map<String, dynamic> raw) async {
-    final r = RemoteTask.fromWire(raw);
-    final local = await _db.taskByIdIncludingDeleted(r.id);
-    if (decideTaskMergeFor(local, r) != MergeAction.apply) return false;
-    await _db.applyRemoteTask(r);
-    return true;
-  }
-
-  Future<bool> _applyTimeEntry(Map<String, dynamic> raw) async {
-    final r = RemoteTimeEntry.fromWire(raw);
-    final local = await _db.timeEntryByIdIncludingDeleted(r.id);
-    if (decideTimeEntryMergeFor(local, r) != MergeAction.apply) return false;
-    await _db.applyRemoteTimeEntry(r);
-    return true;
-  }
-
-  Future<bool> _applyActiveTimer(Map<String, dynamic> raw) async {
-    final r = RemoteActiveTimer.fromWire(raw);
-    final local = await _db.activeTimerByIdIncludingDeleted(r.id);
-    if (decideActiveTimerMergeFor(local, r) != MergeAction.apply) return false;
-    await _db.applyRemoteActiveTimer(r);
-    return true;
-  }
-
-  Future<bool> _applyTemplate(Map<String, dynamic> raw) async {
-    final r = RemoteTemplate.fromWire(raw);
-    final local = await _db.templateByIdIncludingDeleted(r.id);
-    if (decideTemplateMergeFor(local, r) != MergeAction.apply) return false;
-    await _db.applyRemoteTemplate(r);
-    return true;
-  }
-
-  Future<bool> _applyProfile(Map<String, dynamic> raw) async {
-    final r = RemoteProfile.fromWire(raw);
-    final local = await _db.profileByIdIncludingDeleted(r.id);
-    if (decideProfileMergeFor(local, r) != MergeAction.apply) return false;
-    await _db.applyRemoteProfile(r);
-    await _reconcileLogo(r);
-    return true;
-  }
-
   /// Bring the local logo BLOB in line with a just-applied remote profile:
   /// fetch-on-miss when the row points at a Storage object we don't already hold
   /// (bytes absent, or their content hash doesn't match the remote path), and
@@ -608,9 +525,368 @@ class DeltaSyncService {
       // Leave logoPath on the row; a later pass retries the download.
     }
   }
+}
 
-  Future<int> _readCursor(String table) async {
-    final raw = await _db.syncSetting(syncCursorKey(table));
-    return int.tryParse(raw ?? '') ?? 0;
+// ── Pull ────────────────────────────────────────────────────────────────────
+// Free functions, not methods, for the same reason as [pushWithQuarantine]: the
+// service's [SyncTransport] resolves the Supabase singleton eagerly, so a pull
+// hanging off the class can't be unit-tested. Everything here needs only the
+// database and a way to fetch one page.
+
+/// Fetch one page of [table]'s rows past `cursor`, at most `limit` of them.
+typedef PullPage =
+    Future<List<Map<String, dynamic>>> Function(
+      String table,
+      int cursor,
+      int limit,
+    );
+
+Future<void> _noLogoReconcile(RemoteProfile _) async {}
+
+Future<int> _readCursor(AppDatabase db, String table) async {
+  final raw = await db.syncSetting(syncCursorKey(table));
+  return int.tryParse(raw ?? '') ?? 0;
+}
+// ── Pull ────────────────────────────────────────────────────────────────
+// Rows past the cursor, applied under LWW, cursor advanced to the last
+// server_seq seen (whether applied or skipped — both are processed).
+
+/// The pull order: a table's local FK parents come before it. `active_timers`
+/// is last (it references projects AND tasks), `profiles` after `templates`.
+const _pullOrder = [
+  kTableClients,
+  kTableProjects,
+  kTableTasks,
+  kTableTimeEntries,
+  kTableTemplates,
+  kTableProfiles,
+  kTableActiveTimers,
+];
+
+/// Fetch every table's delta in full, then apply the whole set in one
+/// transaction, parents first (#350).
+///
+/// Fetch-then-apply, rather than apply-as-you-page, because the local FKs are
+/// cross-table while the server's row cap is per-table. Paging each table
+/// independently and applying as we go lets a child arrive in its page while
+/// its parent sits beyond the parent table's page — `applyRemote*` is a bare
+/// insert under `PRAGMA foreign_keys = ON`, so that throws, aborts the pass,
+/// and (since the cursor never advances past it) fails identically forever.
+/// Buffering the whole delta first means [_resolveParents] can see every row
+/// that is about to land, so the ordering question is answered before a single
+/// write happens.
+///
+/// Note global `server_seq` order would NOT rescue an apply-as-you-page design:
+/// a fresh device sees only each row's latest state, so a parent edited
+/// recently carries a higher seq than a child created long ago — children
+/// genuinely precede parents on a from-scratch pull.
+///
+/// The cost is holding one pass's delta in memory. Acceptable at personal-org
+/// scale, and not a new class of cost (the previous code buffered a whole
+/// table's response too). ALTERNATIVE IF A PASS EVER OUTGROWS MEMORY: page and
+/// apply incrementally, parking rows whose parent hasn't arrived in a pending
+/// buffer and retrying it after each page — bounded memory and resumable
+/// mid-pass, at the cost of real bookkeeping. Recorded on #350; not built,
+/// because this shape is provably correct and that one has more ways to be
+/// subtly wrong.
+Future<({int pulled, int applied, int awaitingParent})> pullAll(
+  AppDatabase db,
+  PullPage fetchPage, {
+  Future<void> Function(RemoteProfile) reconcileLogo = _noLogoReconcile,
+}) async {
+  final cursors = <String, int>{};
+  final fetched = <String, List<Map<String, dynamic>>>{};
+  var pulled = 0;
+  for (final table in _pullOrder) {
+    final cursor = await _readCursor(db, table);
+    cursors[table] = cursor;
+    final rows = await _fetchAllPages(db, fetchPage, table, cursor);
+    fetched[table] = rows;
+    pulled += rows.length;
   }
+  if (pulled == 0) return (pulled: 0, applied: 0, awaitingParent: 0);
+
+  final resolvable = await _resolveParents(db, fetched);
+
+  // Apply and commit ONE TABLE AT A TIME, parents first.
+  //
+  // Not one transaction for the whole delta: a throw from anywhere would then
+  // roll back every table and leave every cursor unmoved, so a single
+  // undecodable row (the wire codecs are strict — a legacy row with a null
+  // `created_at` throws in `fromWire`) would permanently kill the pull for ALL
+  // tables. That is the very failure class this issue is about, just relocated.
+  // Per-table commits keep the old isolation: a poison row stops its own table
+  // and the tables after it, while everything already committed stays applied
+  // with its cursor advanced, so the next pass resumes rather than restarting.
+  //
+  // FK safety does not need a global transaction — it needs parents committed
+  // before children, which [_pullOrder] gives. FKs stay ON: parent-first order
+  // plus [_resolveParents] make a violation a genuine bug, not something to
+  // defer to commit time.
+  var applied = 0;
+  var awaitingParent = 0;
+  final logoReconcile = <RemoteProfile>[];
+  for (final table in _pullOrder) {
+    final rows = fetched[table]!;
+    if (rows.isEmpty) continue;
+    final accepted = resolvable[table]!;
+    int? maxApplied;
+    await db.transaction(() async {
+      for (final raw in rows) {
+        if (!accepted.contains(raw['id'])) continue;
+        if (await _applyRow(db, table, raw, logoReconcile)) applied++;
+        final seq = (raw['server_seq'] as num?)?.toInt();
+        if (seq != null && seq > (maxApplied ?? 0)) maxApplied = seq;
+      }
+    });
+
+    // Advance the cursor, but never past a row held back for a missing parent:
+    // it must be re-offered on a later pass, once whatever is holding its parent
+    // (a quarantined push on another device, say) clears. Everything before it
+    // is applied, so progress isn't blocked. Re-applying an already-applied row
+    // is a no-op under LWW, so an over-conservative cursor is only wasted work.
+    //
+    // KNOWN COST (#350, not fixed here): a PERMANENTLY orphaned row pins the
+    // cursor below itself for good, so this table's whole tail is re-paged and
+    // re-resolved every pass — fine at a few hundred rows, wasteful at tens of
+    // thousands. The fix is to advance the cursor normally and persist the held
+    // ids for a targeted fetch-by-id instead of rewinding; deliberately not
+    // built yet (it needs new persistence plus a transport path).
+    final held = rows.where((r) => !accepted.contains(r['id'])).toList();
+    awaitingParent += held.length;
+    final heldSeqs =
+        held.map((r) => (r['server_seq'] as num?)?.toInt()).whereType<int>();
+    final ceiling =
+        heldSeqs.isEmpty ? null : heldSeqs.reduce((a, b) => a < b ? a : b);
+    var next = maxApplied ?? cursors[table]!;
+    if (ceiling != null && next >= ceiling) next = ceiling - 1;
+    if (next > cursors[table]!) {
+      await db.setSyncSetting(syncCursorKey(table), '$next');
+    }
+  }
+
+  // Logo bytes travel via Storage, so reconciling them is network I/O — kept
+  // outside the transactions, which must not be held open across a download.
+  for (final r in logoReconcile) {
+    await reconcileLogo(r);
+  }
+  return (pulled: pulled, applied: applied, awaitingParent: awaitingParent);
+}
+
+/// Read one table's rows past [cursor], a page at a time, until an empty page
+/// says we've reached the end. At most one version of each row is returned — the
+/// newest.
+///
+/// The previous code issued a single unbounded `select()` and trusted the
+/// response to be complete. PostgREST caps it (Supabase Settings → API → Max
+/// rows, 1000 by default), so a device pulling real history silently received
+/// only the first page while the status reported a clean pass. Paging by cursor
+/// rather than `.range()` keeps each request independent of the last — no offset
+/// to be invalidated by concurrent writes.
+///
+/// Termination is an EMPTY page, not a short one. A short page would also mean
+/// "end of delta" only while [kPullPageSize] stays below the server's own cap —
+/// and that cap is a dashboard setting this code can't see, so trusting it would
+/// reintroduce silent truncation for anyone who lowered it. Costs one extra
+/// empty request per non-empty table per pass, which buys independence from the
+/// server's configuration.
+///
+/// De-duplication matters because pages are fetched at DIFFERENT TIMES: if
+/// another device edits row X between page 1 and page 3, the `stamp_server_seq`
+/// trigger re-stamps X with a new (higher) seq, so page 1's snapshot of X AND
+/// its newer version both arrive. Keeping both would let the older version's
+/// (satisfiable) parent reference authorise applying the newer version, whose
+/// parent may not be present — an FK violation. Seq order is ascending within
+/// and across pages, so a later occurrence is always the newer one: last write
+/// wins, insertion order preserved for the parent-first apply.
+Future<List<Map<String, dynamic>>> _fetchAllPages(
+  AppDatabase db,
+  PullPage fetchPage,
+  String table,
+  int cursor,
+) async {
+  final byId = <String, Map<String, dynamic>>{};
+  var from = cursor;
+  while (true) {
+    final page = await fetchPage(table, from, kPullPageSize);
+    if (page.isEmpty) break;
+    for (final row in page) {
+      final id = row['id'] as String?;
+      if (id == null) continue;
+      byId.remove(id); // re-insert so the newest version keeps the latest slot
+      byId[id] = row;
+    }
+    final last = (page.last['server_seq'] as num?)?.toInt();
+    // No usable seq to advance past would re-request the same page forever.
+    if (last == null || last <= from) break;
+    from = last;
+  }
+  return byId.values.toList();
+}
+
+/// For each table, which of the fetched ids can be applied — i.e. every local
+/// FK parent it needs either already exists or arrives in this same delta.
+///
+/// A row referencing a parent that is neither is an orphan on the server. That
+/// is reachable in normal operation: #318 quarantines a permanently-rejected
+/// push, so a client can stay local on one device while its projects push
+/// successfully — every other device then pulls children whose parent does not
+/// exist. Applying one would throw and wedge the pass; skipping it degrades to
+/// "not yet", handled by the cursor ceiling in [pullAll].
+///
+/// Resolution is per table in [_pullOrder], so a chain (client → project →
+/// task → entry) collapses correctly: an unresolvable project is absent from
+/// the projects set, which makes its tasks unresolvable in turn.
+Future<Map<String, Set<String>>> _resolveParents(
+  AppDatabase db,
+  Map<String, List<Map<String, dynamic>>> fetched,
+) async {
+  final ok = <String, Set<String>>{};
+  // Arriving in this delta OR already on the device. Both, not either-or: a
+  // table's accepted set is populated before its children are resolved, so
+  // reading it as authoritative (`?? dbCheck`) would make an empty set mean
+  // "no such parent" and hold back every child of an already-local parent —
+  // i.e. almost everything on an ordinary incremental pull.
+  Future<bool> exists(String table, String id) async =>
+      (ok[table]?.contains(id) ?? false) ||
+      await db.rowExistsForSync(table, id);
+
+  for (final table in _pullOrder) {
+    final accepted = <String>{};
+    for (final raw in fetched[table]!) {
+      final id = raw['id'] as String?;
+      if (id == null) continue;
+      var resolved = true;
+      for (final ref in _parentRefs(table, raw)) {
+        if (!await exists(ref.table, ref.id)) {
+          resolved = false;
+          break;
+        }
+      }
+      if (resolved) accepted.add(id);
+    }
+    ok[table] = accepted;
+  }
+  return ok;
+}
+
+/// The local FK parents a wire row requires. Nullable FKs contribute nothing
+/// when absent — a null reference is satisfiable as-is.
+Iterable<({String table, String id})> _parentRefs(
+  String table,
+  Map<String, dynamic> raw,
+) {
+  ({String table, String id})? ref(String parent, String key) {
+    final id = raw[key] as String?;
+    return id == null ? null : (table: parent, id: id);
+  }
+
+  final refs = switch (table) {
+    kTableProjects => [ref(kTableClients, 'client_id')],
+    kTableTasks => [ref(kTableProjects, 'project_id')],
+    kTableTimeEntries => [
+      ref(kTableProjects, 'project_id'),
+      ref(kTableTasks, 'task_id'),
+    ],
+    kTableProfiles => [ref(kTableTemplates, 'template_id')],
+    kTableActiveTimers => [
+      ref(kTableProjects, 'project_id'),
+      ref(kTableTasks, 'task_id'),
+    ],
+    _ => const <({String table, String id})?>[], // clients, templates: roots
+  };
+  return refs.whereType<({String table, String id})>();
+}
+
+/// Decode + LWW-apply one wire row for [table]. Profiles additionally queue
+/// their logo for reconciliation once the transaction has committed.
+Future<bool> _applyRow(
+  AppDatabase db,
+  String table,
+  Map<String, dynamic> raw,
+  List<RemoteProfile> logoReconcile,
+) async {
+  switch (table) {
+    case kTableClients:
+      return _applyClient(db, raw);
+    case kTableProjects:
+      return _applyProject(db, raw);
+    case kTableTasks:
+      return _applyTask(db, raw);
+    case kTableTimeEntries:
+      return _applyTimeEntry(db, raw);
+    case kTableTemplates:
+      return _applyTemplate(db, raw);
+    case kTableProfiles:
+      final r = RemoteProfile.fromWire(raw);
+      if (!await _applyProfileRow(db, r)) return false;
+      logoReconcile.add(r);
+      return true;
+    case kTableActiveTimers:
+      return _applyActiveTimer(db, raw);
+  }
+  throw StateError('no apply path for table $table');
+}
+
+// Per-table LWW-apply: decode → find local match (tombstones included) →
+// apply via the fromRemote path iff the remote clock wins. Returns whether it
+// applied (for the count).
+
+Future<bool> _applyClient(AppDatabase db, Map<String, dynamic> raw) async {
+  final r = RemoteClient.fromWire(raw);
+  final local = await db.clientByIdIncludingDeleted(r.id);
+  if (decideClientMergeFor(local, r) != MergeAction.apply) return false;
+  await db.applyRemoteClient(r);
+  return true;
+}
+
+Future<bool> _applyProject(AppDatabase db, Map<String, dynamic> raw) async {
+  final r = RemoteProject.fromWire(raw);
+  final local = await db.projectByIdIncludingDeleted(r.id);
+  if (decideProjectMergeFor(local, r) != MergeAction.apply) return false;
+  await db.applyRemoteProject(r);
+  return true;
+}
+
+Future<bool> _applyTask(AppDatabase db, Map<String, dynamic> raw) async {
+  final r = RemoteTask.fromWire(raw);
+  final local = await db.taskByIdIncludingDeleted(r.id);
+  if (decideTaskMergeFor(local, r) != MergeAction.apply) return false;
+  await db.applyRemoteTask(r);
+  return true;
+}
+
+Future<bool> _applyTimeEntry(AppDatabase db, Map<String, dynamic> raw) async {
+  final r = RemoteTimeEntry.fromWire(raw);
+  final local = await db.timeEntryByIdIncludingDeleted(r.id);
+  if (decideTimeEntryMergeFor(local, r) != MergeAction.apply) return false;
+  await db.applyRemoteTimeEntry(r);
+  return true;
+}
+
+Future<bool> _applyActiveTimer(AppDatabase db, Map<String, dynamic> raw) async {
+  final r = RemoteActiveTimer.fromWire(raw);
+  final local = await db.activeTimerByIdIncludingDeleted(r.id);
+  if (decideActiveTimerMergeFor(local, r) != MergeAction.apply) return false;
+  await db.applyRemoteActiveTimer(r);
+  return true;
+}
+
+Future<bool> _applyTemplate(AppDatabase db, Map<String, dynamic> raw) async {
+  final r = RemoteTemplate.fromWire(raw);
+  final local = await db.templateByIdIncludingDeleted(r.id);
+  if (decideTemplateMergeFor(local, r) != MergeAction.apply) return false;
+  await db.applyRemoteTemplate(r);
+  return true;
+}
+
+/// The row half of applying a profile. The logo half ([_reconcileLogo]) is
+/// deliberately NOT called here: it downloads from Storage, and the apply now
+/// runs inside one transaction for the whole delta (#350), which must not be
+/// held open across network I/O. [pullAll] runs it after the commit.
+Future<bool> _applyProfileRow(AppDatabase db, RemoteProfile r) async {
+  final local = await db.profileByIdIncludingDeleted(r.id);
+  if (decideProfileMergeFor(local, r) != MergeAction.apply) return false;
+  await db.applyRemoteProfile(r);
+  return true;
 }
