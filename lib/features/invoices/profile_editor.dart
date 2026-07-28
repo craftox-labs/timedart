@@ -203,6 +203,23 @@ class _ProfileEditorState extends State<ProfileEditor> {
     return _defaultTemplate();
   }
 
+  /// The dropdown's value, guaranteed to match exactly one item.
+  ///
+  /// A profile can legitimately reference a since-deleted template —
+  /// [AppDatabase.templateById] is unfiltered by design so old invoices still
+  /// render — but the picker lists only live ones ([AppDatabase.watchTemplates]
+  /// filters tombstones). Passing the dangling id straight to [DropdownButton]
+  /// trips its "exactly one item with this value" assertion on the ZERO side and
+  /// the whole editor renders as a red error box, which is what deleting a
+  /// template out from under a profile used to do (#347).
+  ///
+  /// Returns null in that case, so the picker shows unset while the preview
+  /// still falls back via [_selectedTemplate]. `_templateId` itself is left
+  /// alone: the dead reference is only rewritten if the user actually picks a
+  /// template, rather than silently on open.
+  String? get _templateIdForPicker =>
+      _templates.any((t) => t.id == _templateId) ? _templateId : null;
+
   InvoiceProfile _draft() => InvoiceProfile(
     id: widget.initial?.id ?? '',
     name: _t('name').isEmpty ? 'Untitled' : _t('name'),
@@ -454,7 +471,7 @@ class _ProfileEditorState extends State<ProfileEditor> {
                   Expanded(
                     child: EditorDropdown<String>(
                       label: 'Template',
-                      value: _templateId,
+                      value: _templateIdForPicker,
                       items: [
                         for (final t in _templates)
                           DropdownMenuItem(value: t.id, child: Text(t.name)),
