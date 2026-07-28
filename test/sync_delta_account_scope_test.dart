@@ -157,6 +157,27 @@ void main() {
       expect(await db.quarantinedOutboxCount(), 0);
     });
 
+    test('handles more off-org rows than SQLite has bind variables', () async {
+      // Regression: the first cut materialised the off-org ids and bound one
+      // variable each, which throws "too many SQL variables" past 32766. This
+      // runs every sync pass over whatever the device holds — the caller never
+      // gets to size the input — so it has to be a subquery, not an IN list.
+      const n = 40000;
+      await db.batch((b) => b.insertAll(db.clients, [
+            for (var i = 0; i < n; i++)
+              ClientsCompanion.insert(
+                  id: Value('c$i'),
+                  name: 'C$i',
+                  defaultRate: 100,
+                  orgId: const Value('org-a')),
+          ]));
+      await db.markDirtyForSync(
+          kTableClients, [for (var i = 0; i < n; i++) 'c$i']);
+
+      expect(await db.pruneOutboxForOtherOrgs('org-b'), n);
+      expect(await db.outboxRowIds(kTableClients), isEmpty);
+    }, timeout: const Timeout(Duration(minutes: 2)));
+
     test('is a no-op when everything is on the active org', () async {
       await insertClient(id: 'mine', orgId: 'org-b');
       await db.markDirtyForSync(kTableClients, ['mine']);

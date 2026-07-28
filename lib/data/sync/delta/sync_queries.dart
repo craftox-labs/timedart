@@ -408,35 +408,46 @@ extension DeltaSyncQueries on AppDatabase {
   /// dropped.
   Future<int> pruneOutboxForOtherOrgs(String activeOrg) async {
     var dropped = 0;
-    for (final (name, ids) in [
-      (kTableClients, await _offOrgIds(clients, clients.id, clients.orgId, activeOrg)),
-      (kTableProjects, await _offOrgIds(projects, projects.id, projects.orgId, activeOrg)),
-      (kTableTasks, await _offOrgIds(tasks, tasks.id, tasks.orgId, activeOrg)),
-      (kTableTimeEntries, await _offOrgIds(timeEntries, timeEntries.id, timeEntries.orgId, activeOrg)),
-      (kTableActiveTimers, await _offOrgIds(activeTimers, activeTimers.id, activeTimers.orgId, activeOrg)),
-      (kTableTemplates, await _offOrgIds(templates, templates.id, templates.orgId, activeOrg)),
-      (kTableProfiles, await _offOrgIds(profiles, profiles.id, profiles.orgId, activeOrg)),
-    ]) {
-      if (ids.isEmpty) continue;
-      dropped += await (delete(syncOutbox)
-            ..where((o) => o.targetTable.equals(name) & o.rowId.isIn(ids)))
-          .go();
-    }
+    dropped += await _pruneTable(
+        kTableClients, clients, clients.id, clients.orgId, activeOrg);
+    dropped += await _pruneTable(
+        kTableProjects, projects, projects.id, projects.orgId, activeOrg);
+    dropped +=
+        await _pruneTable(kTableTasks, tasks, tasks.id, tasks.orgId, activeOrg);
+    dropped += await _pruneTable(kTableTimeEntries, timeEntries,
+        timeEntries.id, timeEntries.orgId, activeOrg);
+    dropped += await _pruneTable(kTableActiveTimers, activeTimers,
+        activeTimers.id, activeTimers.orgId, activeOrg);
+    dropped += await _pruneTable(
+        kTableTemplates, templates, templates.id, templates.orgId, activeOrg);
+    dropped += await _pruneTable(
+        kTableProfiles, profiles, profiles.id, profiles.orgId, activeOrg);
     return dropped;
   }
 
-  /// Ids in [table] stamped to a real org that isn't [activeOrg].
-  Future<List<String>> _offOrgIds<T extends Table, R>(
+  /// Dequeue one table's off-org rows.
+  ///
+  /// The off-org ids go in as a SUBQUERY, not as a materialised `IN (?, ?, …)`
+  /// list. Binding one variable per row caps out at SQLite's
+  /// `SQLITE_MAX_VARIABLE_NUMBER` (32766) and throws "too many SQL variables" —
+  /// measured: fine at 5k rows, throws at 40k. This runs every sync pass, so the
+  /// input is whatever the device holds, not something the caller sizes. Two
+  /// bound variables now, regardless of row count.
+  Future<int> _pruneTable<T extends Table, R>(
+    String name,
     TableInfo<T, R> table,
     GeneratedColumn<String> idCol,
     GeneratedColumn<String> orgCol,
     String activeOrg,
-  ) =>
-      (selectOnly(table)
-            ..addColumns([idCol])
-            ..where(orgCol.isNotNull() & orgCol.equals(activeOrg).not()))
-          .map((r) => r.read(idCol)!)
-          .get();
+  ) {
+    final offOrg = selectOnly(table)
+      ..addColumns([idCol])
+      ..where(orgCol.isNotNull() & orgCol.equals(activeOrg).not());
+    return (delete(syncOutbox)
+          ..where(
+              (o) => o.targetTable.equals(name) & o.rowId.isInQuery(offOrg)))
+        .go();
+  }
 
   /// Shared re-home body — same shape as [_adoptOrphans] but matching one exact
   /// org rather than "no org".
