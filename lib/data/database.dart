@@ -395,6 +395,7 @@ class AppDatabase extends _$AppDatabase {
     String tableName,
     Iterable<String> ids, {
     bool authored = true,
+    Iterable<String> parentIds = const [],
   }) async {
     var list = ids.toList();
     if (list.isEmpty) return;
@@ -404,6 +405,18 @@ class AppDatabase extends _$AppDatabase {
       // enabling sync later would find an edited row still flagged as disposable
       // scaffolding and [discardUnclaimedSeedDefaults] would delete real work.
       await _retireSeedMarkerFor(tableName, list);
+      // Same idea for the first-run example content graph (#351) — see
+      // [_retireExampleSeedGraphIfTouched] for why it retires as a unit rather
+      // than row by row, and why a genuinely new child counts as touching it
+      // too via [parentIds] — see the callers ([addTask], [addEntry], etc).
+      final graphIds = await _retireExampleSeedGraphIfTouched(
+        tableName,
+        list,
+        parentIds: parentIds,
+      );
+      if (graphIds.isNotEmpty) {
+        list = {...list, ...graphIds}.toList();
+      }
     } else {
       final marked = await _seedIdFor(tableName);
       if (marked != null) list = list.where((id) => id != marked).toList();
@@ -1160,58 +1173,106 @@ class AppDatabase extends _$AppDatabase {
     await _setFlag(_exampleSeededKey, true);
   }
 
+  // Inserts directly rather than through addClient/addProject/addTask/addEntry
+  // (which enqueue via markDirtyForSync), same reason [ensureInvoiceDefaults]
+  // inserts templates/profiles raw: this data mints before the device knows
+  // whether it is starting fresh or joining an existing account, so it must
+  // NOT be born already queued for push. Recorded as a seed graph (#351) — see
+  // [_retireExampleSeedGraphIfTouched] — and adopted like anything else once a
+  // real write touches any row in it.
   Future<void> _insertExampleData() => transaction(() async {
     final now = DateTime.now();
-    final clientId = await addClient(
-      name: 'Example Client',
-      contactName: 'Jordan Example',
-      email: 'hello@example.com',
-      defaultRate: 80,
-    );
-    final projectA = await addProject(
-      clientId: clientId,
-      code: 'EXAMPLE',
-      title: 'Example Project',
-    );
-    final projectB = await addProject(
-      clientId: clientId,
-      code: 'EXAMPLE2',
-      title: 'Example Project 2',
-      rate: 95,
-    );
-    final planning = await addTask(projectId: projectA, title: 'Planning');
-    final design = await addTask(projectId: projectA, title: 'Design');
-    final review = await addTask(projectId: projectA, title: 'Review');
-    final research = await addTask(projectId: projectB, title: 'Research');
-    final documentation =
-        await addTask(projectId: projectB, title: 'Documentation');
 
-    Future<void> entry(
+    final clientId = idGen.newId();
+    await into(clients).insert(
+      ClientsCompanion.insert(
+        id: Value(clientId),
+        name: 'Example Client',
+        contactName: const Value('Jordan Example'),
+        email: const Value('hello@example.com'),
+        defaultRate: 80,
+      ),
+    );
+
+    Future<String> project(String code, String title, {double? rate}) async {
+      final id = idGen.newId();
+      await into(projects).insert(
+        ProjectsCompanion.insert(
+          id: Value(id),
+          clientId: clientId,
+          code: Value(code),
+          title: title,
+          rate: rate == null ? const Value.absent() : Value(rate),
+          status: const Value('active'),
+          createdAt: Value(now),
+        ),
+      );
+      return id;
+    }
+
+    final projectA = await project('EXAMPLE', 'Example Project');
+    final projectB = await project('EXAMPLE2', 'Example Project 2', rate: 95);
+
+    Future<String> task(String projectId, String title) async {
+      final id = idGen.newId();
+      await into(tasks).insert(
+        TasksCompanion.insert(
+          id: Value(id),
+          projectId: projectId,
+          title: title,
+          status: const Value('active'),
+          createdAt: Value(now),
+        ),
+      );
+      return id;
+    }
+
+    final planning = await task(projectA, 'Planning');
+    final design = await task(projectA, 'Design');
+    final review = await task(projectA, 'Review');
+    final research = await task(projectB, 'Research');
+    final documentation = await task(projectB, 'Documentation');
+
+    Future<String> entry(
       String projectId,
       String taskId,
       String note,
       int daysAgo,
       int seconds,
-    ) {
+    ) async {
+      final id = idGen.newId();
       final started = now.subtract(Duration(days: daysAgo));
-      return addEntry(
-        projectId: projectId,
-        taskId: taskId,
-        description: note,
-        startedAt: started,
-        endedAt: started.add(Duration(seconds: seconds)),
-        seconds: seconds,
+      await into(timeEntries).insert(
+        TimeEntriesCompanion.insert(
+          id: Value(id),
+          projectId: projectId,
+          taskId: Value(taskId),
+          description: Value(note),
+          startedAt: started,
+          endedAt: started.add(Duration(seconds: seconds)),
+          seconds: seconds,
+        ),
       );
+      return id;
     }
 
-    await entry(projectA, planning, 'Kickoff & scope', 9, 6300); // 1h45m
-    await entry(projectA, design, 'First draft', 7, 7800); // 2h10m
-    await entry(projectA, design, 'Layout revisions', 5, 4800); // 1h20m
-    await entry(projectA, review, 'Feedback round', 3, 3000); // 0h50m
-    await entry(projectA, planning, 'Client call', 2, 1800); // 0h30m
-    await entry(projectB, research, 'Background reading', 6, 5400); // 1h30m
-    await entry(projectB, research, 'Notes consolidation', 4, 2700); // 0h45m
-    await entry(projectB, documentation, 'Write-up', 1, 7200); // 2h00m
+    final entryIds = [
+      await entry(projectA, planning, 'Kickoff & scope', 9, 6300), // 1h45m
+      await entry(projectA, design, 'First draft', 7, 7800), // 2h10m
+      await entry(projectA, design, 'Layout revisions', 5, 4800), // 1h20m
+      await entry(projectA, review, 'Feedback round', 3, 3000), // 0h50m
+      await entry(projectA, planning, 'Client call', 2, 1800), // 0h30m
+      await entry(projectB, research, 'Background reading', 6, 5400), // 1h30m
+      await entry(projectB, research, 'Notes consolidation', 4, 2700), // 0h45m
+      await entry(projectB, documentation, 'Write-up', 1, 7200), // 2h00m
+    ];
+
+    await _recordExampleSeedGraph(
+      clientIds: [clientId],
+      projectIds: [projectA, projectB],
+      taskIds: [planning, design, review, research, documentation],
+      entryIds: entryIds,
+    );
   });
 
   /// The first live, non-archived project by the ordering the project list uses
@@ -1248,7 +1309,11 @@ class AppDatabase extends _$AppDatabase {
         seconds: seconds,
       ),
     );
-    await markDirtyForSync(timeEntries.actualTableName, [id]);
+    await markDirtyForSync(
+      timeEntries.actualTableName,
+      [id],
+      parentIds: [projectId, taskId],
+    );
   });
 
   // [projectId] is required (not optional) so every caller states the entry's
@@ -1276,7 +1341,11 @@ class AppDatabase extends _$AppDatabase {
         updatedAt: Value(DateTime.now()),
       ),
     );
-    await markDirtyForSync(timeEntries.actualTableName, [id]);
+    await markDirtyForSync(
+      timeEntries.actualTableName,
+      [id],
+      parentIds: [projectId, taskId],
+    );
   });
 
   // Soft-delete (sync tombstone): set deletedAt + bump updatedAt instead of a
@@ -1312,7 +1381,11 @@ class AppDatabase extends _$AppDatabase {
           createdAt: Value(DateTime.now()),
         ),
       );
-      await markDirtyForSync(projects.actualTableName, [id]);
+      await markDirtyForSync(
+        projects.actualTableName,
+        [id],
+        parentIds: [clientId],
+      );
       return id;
     });
   }
@@ -1333,7 +1406,11 @@ class AppDatabase extends _$AppDatabase {
         updatedAt: Value(DateTime.now()),
       ),
     );
-    await markDirtyForSync(projects.actualTableName, [id]);
+    await markDirtyForSync(
+      projects.actualTableName,
+      [id],
+      parentIds: [clientId],
+    );
   });
 
   // Blocked while the project still has tasks or time entries (both FK-reference
@@ -1428,7 +1505,11 @@ class AppDatabase extends _$AppDatabase {
           createdAt: Value(DateTime.now()),
         ),
       );
-      await markDirtyForSync(tasks.actualTableName, [id]);
+      await markDirtyForSync(
+        tasks.actualTableName,
+        [id],
+        parentIds: [projectId],
+      );
       return id;
     });
   }
@@ -1898,6 +1979,112 @@ class AppDatabase extends _$AppDatabase {
     }
   }
 
+  // ── Seed provenance for the first-run example content (#351) ─────────────
+  // Sibling of the branding seed markers above, same root cause: a fresh
+  // install mints [_insertExampleData]'s Example Client/projects/tasks/entries
+  // before it knows whether it's starting an account or joining one, so
+  // adopting and pushing them gives every device that ever joins the account
+  // its OWN copy of the demo (#351).
+  //
+  // Unlike the branding seed, this is a GRAPH, not a single row: a client, its
+  // two projects, their five tasks, and their eight entries, linked by real
+  // FKs. The marker has to cover the whole set and retire as a unit — if only
+  // the touched row (say, one edited entry) were promoted, it would push with
+  // a `project_id` pointing at a project no device has ever received (adoption
+  // still skips it, since its marker is untouched), an FK no pull can ever
+  // resolve. So touching ANY row in the graph retires and enqueues ALL of it,
+  // in [_retireExampleSeedGraphIfTouched].
+  static const _exampleClientIdsKey = 'example_seed_client_ids';
+  static const _exampleProjectIdsKey = 'example_seed_project_ids';
+  static const _exampleTaskIdsKey = 'example_seed_task_ids';
+  static const _exampleEntryIdsKey = 'example_seed_entry_ids';
+
+  String? _exampleSeedKeyFor(String tableName) {
+    if (tableName == clients.actualTableName) return _exampleClientIdsKey;
+    if (tableName == projects.actualTableName) return _exampleProjectIdsKey;
+    if (tableName == tasks.actualTableName) return _exampleTaskIdsKey;
+    if (tableName == timeEntries.actualTableName) return _exampleEntryIdsKey;
+    return null;
+  }
+
+  /// The still-unclaimed example-graph ids, per content table (empty map
+  /// entries once discarded/retired/never seeded). Read by adoption
+  /// ([DeltaSyncQueries.adoptOrphanClients] et al.) to leave the graph
+  /// org-less while marked.
+  Future<Map<String, Set<String>>> exampleSeedGraph() async => {
+        clients.actualTableName:
+            await _exampleSeedIdsFor(clients.actualTableName),
+        projects.actualTableName:
+            await _exampleSeedIdsFor(projects.actualTableName),
+        tasks.actualTableName: await _exampleSeedIdsFor(tasks.actualTableName),
+        timeEntries.actualTableName:
+            await _exampleSeedIdsFor(timeEntries.actualTableName),
+      };
+
+  Future<Set<String>> _exampleSeedIdsFor(String tableName) async {
+    final key = _exampleSeedKeyFor(tableName);
+    if (key == null) return const {};
+    final raw = await _getSetting(key);
+    if (raw == null || raw.isEmpty) return const {};
+    return raw.split(',').toSet();
+  }
+
+  Future<void> _recordExampleSeedGraph({
+    required List<String> clientIds,
+    required List<String> projectIds,
+    required List<String> taskIds,
+    required List<String> entryIds,
+  }) async {
+    await _setSetting(_exampleClientIdsKey, clientIds.join(','));
+    await _setSetting(_exampleProjectIdsKey, projectIds.join(','));
+    await _setSetting(_exampleTaskIdsKey, taskIds.join(','));
+    await _setSetting(_exampleEntryIdsKey, entryIds.join(','));
+  }
+
+  Future<void> _clearExampleSeedGraph() async {
+    await _clearSetting(_exampleClientIdsKey);
+    await _clearSetting(_exampleProjectIdsKey);
+    await _clearSetting(_exampleTaskIdsKey);
+    await _clearSetting(_exampleEntryIdsKey);
+  }
+
+  /// If [tableName]/[ids] touches a row still marked as part of the example
+  /// seed graph, retire the WHOLE graph and enqueue every other table's ids
+  /// directly (recursing back into [markDirtyForSync], which is a no-op for
+  /// them beyond the plain enqueue since the graph is already cleared by then).
+  /// Returns [tableName]'s own graph ids so the caller folds them into the
+  /// write that triggered this — the row that was actually touched plus every
+  /// sibling row in the same table that came from the seed.
+  ///
+  /// [parentIds] also counts as touching the graph: a genuinely NEW row that
+  /// points at a still-marked seed row as its parent (a real time entry logged
+  /// against the seeded "Example Project", say) is not itself in the graph, so
+  /// checking only [ids] would miss it — the new row is authored and pushes
+  /// fine, but its parent stays marked, org-less, and never pushed, leaving an
+  /// FK no other device can ever resolve. A caller whose row has a real FK onto
+  /// clients/projects/tasks passes that parent's id here (see [addTask],
+  /// [addEntry], [addProject]/[updateProject], [updateEntry]) regardless of
+  /// which table it belongs to — this checks it against every table in the
+  /// graph, not just [tableName]'s.
+  Future<List<String>> _retireExampleSeedGraphIfTouched(
+    String tableName,
+    List<String> ids, {
+    Iterable<String> parentIds = const [],
+  }) async {
+    final graph = await exampleSeedGraph();
+    final touchedHere = graph[tableName]?.intersection(ids.toSet()) ?? const {};
+    final parents = parentIds.toSet();
+    final touchedViaParent = parents.isNotEmpty &&
+        graph.values.any((table) => table.intersection(parents).isNotEmpty);
+    if (touchedHere.isEmpty && !touchedViaParent) return const [];
+    await _clearExampleSeedGraph();
+    for (final entry in graph.entries) {
+      if (entry.key == tableName || entry.value.isEmpty) continue;
+      await markDirtyForSync(entry.key, entry.value);
+    }
+    return graph[tableName]!.toList();
+  }
+
   /// Retire the never-touched first-run defaults once this account has supplied
   /// its own default branding (#324). Returns the rows tombstoned (0–2).
   ///
@@ -1995,6 +2182,100 @@ class AppDatabase extends _$AppDatabase {
         .get();
     return rows.isNotEmpty;
   }
+
+  /// Retire the never-touched first-run example content graph once this
+  /// account has supplied its own content (#351) — the content-table sibling
+  /// of [discardUnclaimedSeedDefaults]. Returns the rows tombstoned (0 when
+  /// nothing is marked, or the graph is genuinely the only content the account
+  /// holds so far).
+  ///
+  /// "The account's own content" means a LIVE row, in any of the four tables,
+  /// that is NOT part of the marked graph — so a device joining an account
+  /// that already has real work discards its own local demo, while a device
+  /// starting the account fresh (the graph really is all there is) keeps it,
+  /// same as first run with no account at all.
+  ///
+  /// A soft delete, like [discardUnclaimedSeedDefaults], and for the same
+  /// reason: the unfiltered by-id reads must still resolve a past invoice's
+  /// client/project. It bypasses [markDirtyForSync] entirely (a raw write, no
+  /// enqueue) — this graph was never pushed, so there is nothing remote to
+  /// tell to delete its copy.
+  Future<int> discardUnclaimedExampleSeedGraph() => transaction(() async {
+    final graph = await exampleSeedGraph();
+    final clientIds = graph[clients.actualTableName]!;
+    final projectIds = graph[projects.actualTableName]!;
+    final taskIds = graph[tasks.actualTableName]!;
+    final entryIds = graph[timeEntries.actualTableName]!;
+    if (clientIds.isEmpty &&
+        projectIds.isEmpty &&
+        taskIds.isEmpty &&
+        entryIds.isEmpty) {
+      return 0;
+    }
+
+    Future<bool> hasOwnRows<T extends Table, R>(
+      TableInfo<T, R> table,
+      GeneratedColumn<String> idCol,
+      GeneratedColumn<DateTime> deletedCol,
+      Set<String> exceptIds,
+    ) async {
+      var where = deletedCol.isNull();
+      if (exceptIds.isNotEmpty) where = where & idCol.isIn(exceptIds).not();
+      final rows =
+          await (selectOnly(table)..addColumns([idCol])..where(where)..limit(1))
+              .get();
+      return rows.isNotEmpty;
+    }
+
+    final hasOwnContent =
+        await hasOwnRows(clients, clients.id, clients.deletedAt, clientIds) ||
+            await hasOwnRows(
+                projects, projects.id, projects.deletedAt, projectIds) ||
+            await hasOwnRows(tasks, tasks.id, tasks.deletedAt, taskIds) ||
+            await hasOwnRows(
+                timeEntries, timeEntries.id, timeEntries.deletedAt, entryIds);
+    if (!hasOwnContent) return 0;
+
+    final now = DateTime.now();
+    var removed = 0;
+
+    // Only rows still LIVE and still present count as tombstoned — a graph id
+    // can already be gone (a backup restore replaced the tables) or already
+    // hand-deleted, same guard [discardUnclaimedSeedDefaults] applies per-row.
+    // An unconditional `UPDATE ... WHERE id IN (...)` would silently match
+    // fewer rows than [ids].length while still reporting the marker's full
+    // count.
+    Future<void> tombstone<T extends Table, R>(
+      TableInfo<T, R> table,
+      GeneratedColumn<String> idCol,
+      GeneratedColumn<DateTime> deletedCol,
+      Set<String> ids,
+      Insertable<R> tombstoneCompanion,
+    ) async {
+      if (ids.isEmpty) return;
+      final live = await (selectOnly(table)
+            ..addColumns([idCol])
+            ..where(idCol.isIn(ids) & deletedCol.isNull()))
+          .map((r) => r.read(idCol)!)
+          .get();
+      if (live.isEmpty) return;
+      await (update(table)..where((_) => idCol.isIn(live)))
+          .write(tombstoneCompanion);
+      removed += live.length;
+    }
+
+    await tombstone(timeEntries, timeEntries.id, timeEntries.deletedAt,
+        entryIds, TimeEntriesCompanion(deletedAt: Value(now), updatedAt: Value(now)));
+    await tombstone(tasks, tasks.id, tasks.deletedAt, taskIds,
+        TasksCompanion(deletedAt: Value(now), updatedAt: Value(now)));
+    await tombstone(projects, projects.id, projects.deletedAt, projectIds,
+        ProjectsCompanion(deletedAt: Value(now), updatedAt: Value(now)));
+    await tombstone(clients, clients.id, clients.deletedAt, clientIds,
+        ClientsCompanion(deletedAt: Value(now), updatedAt: Value(now)));
+
+    await _clearExampleSeedGraph();
+    return removed;
+  });
 
   // Templates (the visual style: colours, font)
   Stream<List<InvoiceTemplate>> watchTemplates() =>

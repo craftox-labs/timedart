@@ -98,7 +98,7 @@ class _RootGateState extends State<RootGate> {
   Widget build(BuildContext context) {
     final Widget child = switch (_mode) {
       _Mode.intro => OnboardingIntro(onFinish: _onIntroFinished),
-      _Mode.onboarding => OnboardingFlow(onDone: _finish),
+      _Mode.onboarding => OnboardingFlow(db: widget.db, onDone: _finish),
       // The shell settles in with a subtle scale on top of the cross-fade, so
       // arriving at the tracker (from the intro or from finishing onboarding)
       // eases in rather than snapping.

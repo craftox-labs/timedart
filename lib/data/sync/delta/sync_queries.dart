@@ -282,21 +282,29 @@ extension DeltaSyncQueries on AppDatabase {
   // they can be enqueued), then updates, then marks them dirty. Returns the
   // number of rows claimed.
 
-  Future<int> adoptOrphanClients(String orgId) => _adoptOrphans(
+  /// Content adoption also skips the still-unclaimed first-run example graph
+  /// (#351) — the client/projects/tasks/entries [AppDatabase.seedFirstRunExampleData]
+  /// mints before the device knows whether it is starting an account or
+  /// joining one. See [AppDatabase.exampleSeedGraph].
+  Future<int> adoptOrphanClients(String orgId) async => _adoptOrphans(
       clients, clients.id, clients.orgId, orgId,
-      (o, now) => ClientsCompanion(orgId: Value(o), updatedAt: Value(now)));
+      (o, now) => ClientsCompanion(orgId: Value(o), updatedAt: Value(now)),
+      exceptIds: (await exampleSeedGraph())[clients.actualTableName]);
 
-  Future<int> adoptOrphanProjects(String orgId) => _adoptOrphans(
+  Future<int> adoptOrphanProjects(String orgId) async => _adoptOrphans(
       projects, projects.id, projects.orgId, orgId,
-      (o, now) => ProjectsCompanion(orgId: Value(o), updatedAt: Value(now)));
+      (o, now) => ProjectsCompanion(orgId: Value(o), updatedAt: Value(now)),
+      exceptIds: (await exampleSeedGraph())[projects.actualTableName]);
 
-  Future<int> adoptOrphanTasks(String orgId) => _adoptOrphans(
+  Future<int> adoptOrphanTasks(String orgId) async => _adoptOrphans(
       tasks, tasks.id, tasks.orgId, orgId,
-      (o, now) => TasksCompanion(orgId: Value(o), updatedAt: Value(now)));
+      (o, now) => TasksCompanion(orgId: Value(o), updatedAt: Value(now)),
+      exceptIds: (await exampleSeedGraph())[tasks.actualTableName]);
 
-  Future<int> adoptOrphanTimeEntries(String orgId) => _adoptOrphans(
+  Future<int> adoptOrphanTimeEntries(String orgId) async => _adoptOrphans(
       timeEntries, timeEntries.id, timeEntries.orgId, orgId,
-      (o, now) => TimeEntriesCompanion(orgId: Value(o), updatedAt: Value(now)));
+      (o, now) => TimeEntriesCompanion(orgId: Value(o), updatedAt: Value(now)),
+      exceptIds: (await exampleSeedGraph())[timeEntries.actualTableName]);
 
   Future<int> adoptOrphanActiveTimers(String orgId) => _adoptOrphans(
       activeTimers, activeTimers.id, activeTimers.orgId, orgId,
@@ -308,15 +316,21 @@ extension DeltaSyncQueries on AppDatabase {
   /// what pushed a second `is_default` row at an existing account. An untouched
   /// seed stays org-less and local; editing it retires the marker and it is
   /// adopted like anything else. See [AppDatabase.seedTemplateId].
-  Future<int> adoptOrphanTemplates(String orgId) async => _adoptOrphans(
-      templates, templates.id, templates.orgId, orgId,
-      (o, now) => TemplatesCompanion(orgId: Value(o), updatedAt: Value(now)),
-      exceptId: await seedTemplateId());
+  Future<int> adoptOrphanTemplates(String orgId) async {
+    final seed = await seedTemplateId();
+    return _adoptOrphans(
+        templates, templates.id, templates.orgId, orgId,
+        (o, now) => TemplatesCompanion(orgId: Value(o), updatedAt: Value(now)),
+        exceptIds: seed == null ? null : {seed});
+  }
 
-  Future<int> adoptOrphanProfiles(String orgId) async => _adoptOrphans(
-      profiles, profiles.id, profiles.orgId, orgId,
-      (o, now) => ProfilesCompanion(orgId: Value(o), updatedAt: Value(now)),
-      exceptId: await seedProfileId());
+  Future<int> adoptOrphanProfiles(String orgId) async {
+    final seed = await seedProfileId();
+    return _adoptOrphans(
+        profiles, profiles.id, profiles.orgId, orgId,
+        (o, now) => ProfilesCompanion(orgId: Value(o), updatedAt: Value(now)),
+        exceptIds: seed == null ? null : {seed});
+  }
 
   /// Adopt every content table onto [orgId] in one call — the sign-in path
   /// ([DeltaAuthService.resolveOrgAndAdopt]). The 7-table list lives here once so
@@ -499,15 +513,15 @@ extension DeltaSyncQueries on AppDatabase {
     GeneratedColumn<String> orgCol,
     String orgId,
     Insertable<R> Function(String orgId, DateTime now) companionFor, {
-    String? exceptId,
+    Set<String>? exceptIds,
   }) =>
       transaction(() async {
         // Org-less rows only. A row already stamped to a different real org
         // belongs to another account (or another org of this user's) and is left
         // alone — see the section comment and [rehomeAllTables] (#317).
-        final orgLess = exceptId == null
+        final orgLess = (exceptIds == null || exceptIds.isEmpty)
             ? orgCol.isNull()
-            : orgCol.isNull() & idCol.equals(exceptId).not();
+            : orgCol.isNull() & idCol.isIn(exceptIds).not();
         final ids = await (selectOnly(table)
               ..addColumns([idCol])
               ..where(orgLess))
