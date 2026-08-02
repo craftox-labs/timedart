@@ -364,6 +364,11 @@ class DeltaSyncService {
     // nothing left to reconcile on a device joining an existing account.
     await _db.discardUnclaimedSeedDefaults();
 
+    // Same idea for the first-run example client/projects/tasks/entries
+    // (#351): if the account has just delivered its own real content, this
+    // device's still-untouched demo graph is disposable scaffolding too.
+    await _db.discardUnclaimedExampleSeedGraph();
+
     // A pulled row can carry `is_default` set, giving the device two defaults —
     // the local write path keeps that invariant, the apply path can't (#345).
     // Repair after the whole pull, not per row, so a batch that moves the flag

@@ -7,6 +7,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:material_symbols_icons/symbols.dart';
 import 'package:timedart/constants/tokens.dart';
+import 'package:timedart/data/database.dart';
+import 'package:timedart/data/sync/delta/auth_service.dart';
+import 'package:timedart/data/sync/delta/delta_config.dart';
+import 'package:timedart/data/sync/delta/delta_keys.dart';
+import 'package:timedart/data/sync/delta/sync_queries.dart';
 import 'package:timedart/features/invoices/editor_common.dart';
 import 'package:timedart/features/invoices/invoice_region.dart';
 import 'package:timedart/features/onboarding/onboarding_controller.dart';
@@ -24,7 +29,11 @@ import 'package:timedart/features/onboarding/onboarding_machine.dart';
 // tappable flow cards (#137); bespoke per-stage illustrations remain to come.
 // The startup intro animation is phase (e), ahead of the gate.
 class OnboardingFlow extends StatefulWidget {
-  const OnboardingFlow({super.key, required this.onDone});
+  const OnboardingFlow({super.key, required this.db, required this.onDone});
+
+  /// Needed only for the Welcome step's "Sign in" entry point (#352) — the
+  /// wizard itself never reads or writes the database.
+  final AppDatabase db;
 
   /// Called once when the flow finishes (last step or "Skip setup"), carrying
   /// whatever was captured. Blank fields stay null → seeded defaults kept.
@@ -87,6 +96,111 @@ class _OnboardingFlowState extends State<OnboardingFlow>
   void _apply(void Function() transition) {
     setState(transition);
     if (_machine.isComplete) widget.onDone(_captured);
+  }
+
+  // Second-device entry point (#352): sign in to an existing account BEFORE
+  // the wizard writes anything onto the seeded default profile. Success skips
+  // the rest of the wizard outright — the account's own branding/content
+  // arrives on the sync pass the shell kicks off at mount, and the seeded
+  // scaffolding stays disposable until then (#324/#351). A leaner cousin of
+  // the Settings → Account dialog (adaptive_shell.dart): there is never an
+  // existing session to sign out of here, so only the sign-in path exists.
+  Future<void> _showSignIn() async {
+    final auth = DeltaAuthService(widget.db);
+    final emailCtrl = TextEditingController();
+    final passwordCtrl = TextEditingController();
+    String? error;
+    var busy = false;
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) {
+          void update(void Function() fn) {
+            if (dialogContext.mounted) setDialogState(fn);
+          }
+
+          Future<void> submit() async {
+            if (busy) return;
+            update(() {
+              busy = true;
+              error = null;
+            });
+            try {
+              await auth.signInWithPassword(
+                email: emailCtrl.text.trim(),
+                password: passwordCtrl.text,
+              );
+              // Arms the shell's SyncController at mount (it mirrors this flag
+              // in initState) — the first pass then signs in again (cheap,
+              // already authenticated), resolves the org, and pulls.
+              await widget.db.setSyncSetting(kSyncEnabled, '1');
+              if (dialogContext.mounted) Navigator.of(dialogContext).pop();
+              if (mounted) _apply(_machine.skipAll);
+            } catch (e) {
+              update(() {
+                busy = false;
+                error = '$e';
+              });
+            }
+          }
+
+          return AlertDialog(
+            title: const Text('Sign in'),
+            content: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 360),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Sign in with the same email + password you used on your '
+                    'other device to pick up its data here.',
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: emailCtrl,
+                    enabled: !busy,
+                    autofocus: true,
+                    keyboardType: TextInputType.emailAddress,
+                    decoration: const InputDecoration(labelText: 'Email'),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: passwordCtrl,
+                    enabled: !busy,
+                    obscureText: true,
+                    decoration: const InputDecoration(labelText: 'Password'),
+                  ),
+                  if (error != null) ...[
+                    const SizedBox(height: 12),
+                    Text(
+                      error!,
+                      style: TextStyle(
+                        color: Theme.of(dialogContext).colorScheme.error,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            actions: [
+              OutlinedButton(
+                onPressed: busy
+                    ? null
+                    : () => Navigator.of(dialogContext).pop(),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                onPressed: busy ? null : submit,
+                child: const Text('Sign in'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    emailCtrl.dispose();
+    passwordCtrl.dispose();
   }
 
   Future<void> _pickLogo() async {
@@ -178,6 +292,30 @@ class _OnboardingFlowState extends State<OnboardingFlow>
           _welcome(narrow),
           const SizedBox(height: AppTokens.space2xl),
           _entranceSlide(Center(child: _primaryButton()), const Offset(0, 1)),
+          // A second device joining an existing account belongs here, not in
+          // the wizard meant for starting a new business (#352). Gated on the
+          // build actually shipping the sync layer. Deliberately subtle — sync
+          // is an optional feature for people who want it, not the app's main
+          // path, so this must read as a quiet aside, not a second call to
+          // action competing with "Get started".
+          if (deltaSyncConfigured) ...[
+            const SizedBox(height: AppTokens.spaceXl),
+            _entranceSlide(
+              Center(
+                child: TextButton(
+                  onPressed: _showSignIn,
+                  style: TextButton.styleFrom(shape: _buttonShape),
+                  child: Text(
+                    'Already have an account? Sign in',
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+              ),
+              const Offset(0, 1),
+            ),
+          ],
         ],
       ),
     ),
