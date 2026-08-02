@@ -395,6 +395,7 @@ class AppDatabase extends _$AppDatabase {
     String tableName,
     Iterable<String> ids, {
     bool authored = true,
+    Iterable<String> parentIds = const [],
   }) async {
     var list = ids.toList();
     if (list.isEmpty) return;
@@ -406,8 +407,13 @@ class AppDatabase extends _$AppDatabase {
       await _retireSeedMarkerFor(tableName, list);
       // Same idea for the first-run example content graph (#351) — see
       // [_retireExampleSeedGraphIfTouched] for why it retires as a unit rather
-      // than row by row.
-      final graphIds = await _retireExampleSeedGraphIfTouched(tableName, list);
+      // than row by row, and why a genuinely new child counts as touching it
+      // too via [parentIds] — see the callers ([addTask], [addEntry], etc).
+      final graphIds = await _retireExampleSeedGraphIfTouched(
+        tableName,
+        list,
+        parentIds: parentIds,
+      );
       if (graphIds.isNotEmpty) {
         list = {...list, ...graphIds}.toList();
       }
@@ -1303,7 +1309,11 @@ class AppDatabase extends _$AppDatabase {
         seconds: seconds,
       ),
     );
-    await markDirtyForSync(timeEntries.actualTableName, [id]);
+    await markDirtyForSync(
+      timeEntries.actualTableName,
+      [id],
+      parentIds: [projectId, taskId],
+    );
   });
 
   // [projectId] is required (not optional) so every caller states the entry's
@@ -1331,7 +1341,11 @@ class AppDatabase extends _$AppDatabase {
         updatedAt: Value(DateTime.now()),
       ),
     );
-    await markDirtyForSync(timeEntries.actualTableName, [id]);
+    await markDirtyForSync(
+      timeEntries.actualTableName,
+      [id],
+      parentIds: [projectId, taskId],
+    );
   });
 
   // Soft-delete (sync tombstone): set deletedAt + bump updatedAt instead of a
@@ -1367,7 +1381,11 @@ class AppDatabase extends _$AppDatabase {
           createdAt: Value(DateTime.now()),
         ),
       );
-      await markDirtyForSync(projects.actualTableName, [id]);
+      await markDirtyForSync(
+        projects.actualTableName,
+        [id],
+        parentIds: [clientId],
+      );
       return id;
     });
   }
@@ -1388,7 +1406,11 @@ class AppDatabase extends _$AppDatabase {
         updatedAt: Value(DateTime.now()),
       ),
     );
-    await markDirtyForSync(projects.actualTableName, [id]);
+    await markDirtyForSync(
+      projects.actualTableName,
+      [id],
+      parentIds: [clientId],
+    );
   });
 
   // Blocked while the project still has tasks or time entries (both FK-reference
@@ -1483,7 +1505,11 @@ class AppDatabase extends _$AppDatabase {
           createdAt: Value(DateTime.now()),
         ),
       );
-      await markDirtyForSync(tasks.actualTableName, [id]);
+      await markDirtyForSync(
+        tasks.actualTableName,
+        [id],
+        parentIds: [projectId],
+      );
       return id;
     });
   }
@@ -2029,13 +2055,28 @@ class AppDatabase extends _$AppDatabase {
   /// Returns [tableName]'s own graph ids so the caller folds them into the
   /// write that triggered this — the row that was actually touched plus every
   /// sibling row in the same table that came from the seed.
+  ///
+  /// [parentIds] also counts as touching the graph: a genuinely NEW row that
+  /// points at a still-marked seed row as its parent (a real time entry logged
+  /// against the seeded "Example Project", say) is not itself in the graph, so
+  /// checking only [ids] would miss it — the new row is authored and pushes
+  /// fine, but its parent stays marked, org-less, and never pushed, leaving an
+  /// FK no other device can ever resolve. A caller whose row has a real FK onto
+  /// clients/projects/tasks passes that parent's id here (see [addTask],
+  /// [addEntry], [addProject]/[updateProject], [updateEntry]) regardless of
+  /// which table it belongs to — this checks it against every table in the
+  /// graph, not just [tableName]'s.
   Future<List<String>> _retireExampleSeedGraphIfTouched(
     String tableName,
-    List<String> ids,
-  ) async {
+    List<String> ids, {
+    Iterable<String> parentIds = const [],
+  }) async {
     final graph = await exampleSeedGraph();
     final touchedHere = graph[tableName]?.intersection(ids.toSet()) ?? const {};
-    if (touchedHere.isEmpty) return const [];
+    final parents = parentIds.toSet();
+    final touchedViaParent = parents.isNotEmpty &&
+        graph.values.any((table) => table.intersection(parents).isNotEmpty);
+    if (touchedHere.isEmpty && !touchedViaParent) return const [];
     await _clearExampleSeedGraph();
     for (final entry in graph.entries) {
       if (entry.key == tableName || entry.value.isEmpty) continue;
@@ -2197,30 +2238,41 @@ class AppDatabase extends _$AppDatabase {
 
     final now = DateTime.now();
     var removed = 0;
-    if (entryIds.isNotEmpty) {
-      await (update(timeEntries)..where((t) => t.id.isIn(entryIds))).write(
-        TimeEntriesCompanion(deletedAt: Value(now), updatedAt: Value(now)),
-      );
-      removed += entryIds.length;
+
+    // Only rows still LIVE and still present count as tombstoned — a graph id
+    // can already be gone (a backup restore replaced the tables) or already
+    // hand-deleted, same guard [discardUnclaimedSeedDefaults] applies per-row.
+    // An unconditional `UPDATE ... WHERE id IN (...)` would silently match
+    // fewer rows than [ids].length while still reporting the marker's full
+    // count.
+    Future<void> tombstone<T extends Table, R>(
+      TableInfo<T, R> table,
+      GeneratedColumn<String> idCol,
+      GeneratedColumn<DateTime> deletedCol,
+      Set<String> ids,
+      Insertable<R> tombstoneCompanion,
+    ) async {
+      if (ids.isEmpty) return;
+      final live = await (selectOnly(table)
+            ..addColumns([idCol])
+            ..where(idCol.isIn(ids) & deletedCol.isNull()))
+          .map((r) => r.read(idCol)!)
+          .get();
+      if (live.isEmpty) return;
+      await (update(table)..where((_) => idCol.isIn(live)))
+          .write(tombstoneCompanion);
+      removed += live.length;
     }
-    if (taskIds.isNotEmpty) {
-      await (update(tasks)..where((t) => t.id.isIn(taskIds))).write(
-        TasksCompanion(deletedAt: Value(now), updatedAt: Value(now)),
-      );
-      removed += taskIds.length;
-    }
-    if (projectIds.isNotEmpty) {
-      await (update(projects)..where((p) => p.id.isIn(projectIds))).write(
-        ProjectsCompanion(deletedAt: Value(now), updatedAt: Value(now)),
-      );
-      removed += projectIds.length;
-    }
-    if (clientIds.isNotEmpty) {
-      await (update(clients)..where((c) => c.id.isIn(clientIds))).write(
-        ClientsCompanion(deletedAt: Value(now), updatedAt: Value(now)),
-      );
-      removed += clientIds.length;
-    }
+
+    await tombstone(timeEntries, timeEntries.id, timeEntries.deletedAt,
+        entryIds, TimeEntriesCompanion(deletedAt: Value(now), updatedAt: Value(now)));
+    await tombstone(tasks, tasks.id, tasks.deletedAt, taskIds,
+        TasksCompanion(deletedAt: Value(now), updatedAt: Value(now)));
+    await tombstone(projects, projects.id, projects.deletedAt, projectIds,
+        ProjectsCompanion(deletedAt: Value(now), updatedAt: Value(now)));
+    await tombstone(clients, clients.id, clients.deletedAt, clientIds,
+        ClientsCompanion(deletedAt: Value(now), updatedAt: Value(now)));
+
     await _clearExampleSeedGraph();
     return removed;
   });

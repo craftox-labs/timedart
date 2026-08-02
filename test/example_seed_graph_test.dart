@@ -180,6 +180,74 @@ void main() {
       // Only the genuinely new row pushes — the graph itself stays unenqueued.
       expect(await db.outboxRowIds(kTableClients), [mine]);
     });
+
+    test(
+        'a genuinely new task under a still-marked seed project promotes the '
+        'whole graph', () async {
+      // A real, authored task filed under "Example Project" is not itself in
+      // the graph, so checking only the touched row's own id would miss this:
+      // the task would push fine while its parent project stayed marked and
+      // unpushed, leaving an FK no other device could ever resolve.
+      await db.seedFirstRunExampleData();
+      final projectA = (await db.select(db.projects).get())
+          .firstWhere((p) => p.title == 'Example Project')
+          .id;
+
+      final newTask = await db.addTask(projectId: projectA, title: 'Mine');
+
+      final graph = await db.exampleSeedGraph();
+      expect(graph.values.every((ids) => ids.isEmpty), isTrue,
+          reason: 'the parent touch promotes the whole graph');
+      expect(await db.outboxRowIds(kTableProjects), contains(projectA));
+      expect(await db.outboxRowIds(kTableTasks), contains(newTask));
+    });
+
+    test(
+        'a genuinely new entry under a still-marked seed project+task '
+        'promotes the whole graph', () async {
+      await db.seedFirstRunExampleData();
+      final projects = await db.select(db.projects).get();
+      final projectA = projects.firstWhere((p) => p.title == 'Example Project').id;
+      final taskA = (await db.select(db.tasks).get())
+          .firstWhere((t) => t.projectId == projectA)
+          .id;
+
+      await db.addEntry(
+        projectId: projectA,
+        taskId: taskA,
+        startedAt: DateTime(2026, 1, 1),
+        endedAt: DateTime(2026, 1, 1, 1),
+        seconds: 3600,
+      );
+
+      final graph = await db.exampleSeedGraph();
+      expect(graph.values.every((ids) => ids.isEmpty), isTrue);
+      expect(await db.outboxRowIds(kTableProjects), contains(projectA));
+      expect(await db.outboxRowIds(kTableTasks), contains(taskA));
+    });
+
+    test('moving a real project onto a still-marked seed client promotes it',
+        () async {
+      await db.seedFirstRunExampleData();
+      final seedClientId =
+          (await db.select(db.clients).get()).single.id;
+      final myClient = await db.addClient(name: 'Mine', defaultRate: 90);
+      final myProject = await db.addProject(clientId: myClient, title: 'P');
+      // Fold the graph's own clean-slate outbox aside so the assertion below
+      // is about the move, not the prior writes.
+      await db.clearOutbox(kTableClients, [myClient]);
+      await db.clearOutbox(kTableProjects, [myProject]);
+
+      await db.updateProject(
+        id: myProject,
+        clientId: seedClientId,
+        title: 'P',
+      );
+
+      final graph = await db.exampleSeedGraph();
+      expect(graph.values.every((ids) => ids.isEmpty), isTrue);
+      expect(await db.outboxRowIds(kTableClients), contains(seedClientId));
+    });
   });
 
   group('discardUnclaimedExampleSeedGraph', () {
@@ -223,6 +291,33 @@ void main() {
       }
       final graph = await db.exampleSeedGraph();
       expect(graph[kTableClients], hasLength(1));
+    });
+
+    test('counts only rows a restore left behind, not the whole marker',
+        () async {
+      await db.seedFirstRunExampleData();
+      await pullRemoteClient();
+      final realClientId = (await db.select(db.clients).get())
+          .firstWhere((c) => c.id != 'remote-client')
+          .id;
+      // Simulate a restore that replaced the content tables with a snapshot
+      // taken before the seed existed: the marker (device-local app_settings)
+      // now names a client id that no longer exists alongside the real one.
+      await db.into(db.appSettings).insertOnConflictUpdate(
+            AppSettingsCompanion(
+              key: const Value('example_seed_client_ids'),
+              value: Value('$realClientId,vanished-client'),
+              updatedAt: Value(DateTime.now()),
+            ),
+          );
+
+      final removed = await db.discardUnclaimedExampleSeedGraph();
+
+      // 1 client (the real one) + 2 projects + 5 tasks + 8 entries — NOT 2
+      // clients, which an unconditional `ids.length` would have reported.
+      expect(removed, 1 + 2 + 5 + 8);
+      final graph = await db.exampleSeedGraph();
+      expect(graph.values.every((ids) => ids.isEmpty), isTrue);
     });
 
     test('is a no-op once the graph has already been promoted', () async {
